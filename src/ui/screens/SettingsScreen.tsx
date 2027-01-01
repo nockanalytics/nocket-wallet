@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   DEFAULT_WALLET_SETTINGS,
+  hasSharedOperatorSingleRpc,
   MAX_AUTO_LOCK_MINUTES,
   MAX_COINBASE_TIMELOCK_BLOCKS,
   MIN_AUTO_LOCK_MINUTES,
@@ -15,6 +16,7 @@ import { parseStrictDecimalBigInt } from "../storage";
 import type { ReadyWalletState, WalletEvent } from "../store";
 import {
   DECOY_COUNT_OPTIONS,
+  SHARED_OPERATOR_SINGLE_RPC_WARNING,
   formatResetPendingWarning,
   formatUiActionError,
 } from "../view-model";
@@ -74,6 +76,12 @@ export function SettingsScreen({ state, dispatch }: SettingsScreenProps) {
   const enabledCount = rpcEndpoints.filter((ep) => ep.enabled).length;
   const kOptions = Array.from({ length: Math.max(1, enabledCount) }, (_, idx) => idx + 1);
   const pendingReservations = state.utxoState.reservations.size;
+  const showSharedOperatorWarning = hasSharedOperatorSingleRpc({
+    ...state.settings,
+    rpcEndpoints,
+    requiredK,
+    mirrorOrigin,
+  });
 
   const handleAddRpc = (): void => {
     setLocalErrorCode(null);
@@ -192,6 +200,16 @@ export function SettingsScreen({ state, dispatch }: SettingsScreenProps) {
         >
           Settings saved. Changing network, mirror, or RPC quorum invalidates cached UTXOs and
           triggers fresh verification.
+        </div>
+      ) : null}
+
+      {showSharedOperatorWarning ? (
+        <div
+          role="note"
+          data-testid="settings-shared-operator-warning"
+          className="rounded-lg border border-amber-700/80 bg-amber-950/60 p-2.5 text-xs text-amber-100"
+        >
+          {SHARED_OPERATOR_SINGLE_RPC_WARNING}
         </div>
       ) : null}
 

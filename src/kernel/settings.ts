@@ -62,8 +62,28 @@ export function isValidAutoLockMinutes(value: unknown): value is number {
   );
 }
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]"]);
 const VALID_DECOY_COUNTS = new Set<number>([0, 4, 8]);
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.nz",
+  "co.jp",
+  "or.jp",
+  "ne.jp",
+  "com.br",
+  "com.cn",
+  "com.sg",
+  "com.hk",
+  "co.kr",
+  "co.in",
+  "co.za",
+]);
 
 export const DEFAULT_WALLET_SETTINGS: WalletSettings = Object.freeze({
   networkId: "mainnet",
@@ -309,4 +329,49 @@ export function computeNetworkProvenance(settings: WalletSettings): string {
     .sort(codeUnitCompare);
 
   return `v1|net=${normalized.networkId}|mirror=${normalized.mirrorOrigin}|k=${normalized.requiredK}|cb=${normalized.coinbaseTimelockBlocks.toString()}|rpcs=${sortedEnabledOrigins.join(",")}`;
+}
+
+/**
+ * Extract the registrable domain (eTLD+1) from a normalized origin URL, or the literal
+ * host for IP/single-label addresses. Pure string/URL inspection (zero I/O).
+ */
+export function extractRegistrableDomain(origin: string): string | null {
+  let host: string;
+  try {
+    host = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return null;
+  }
+  if (host.length === 0) {
+    return null;
+  }
+  if (host.startsWith("[") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return host;
+  }
+  const labels = host.split(".").filter((part) => part.length > 0);
+  if (labels.length <= 2) {
+    return labels.join(".");
+  }
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+    return `${labels[labels.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+/**
+ * Returns `true` when every enabled RPC endpoint shares the same operator registrable
+ * domain (eTLD+1) as `mirrorOrigin` — meaning a single operator controls both the
+ * mirror/checkpoint source and every active RPC view (regardless of `requiredK`).
+ */
+export function hasSharedOperatorSingleRpc(settings: WalletSettings): boolean {
+  const mirrorDomain = extractRegistrableDomain(settings.mirrorOrigin);
+  if (mirrorDomain === null) {
+    return false;
+  }
+  const enabled = settings.rpcEndpoints.filter((ep) => ep.enabled);
+  if (enabled.length === 0) {
+    return false;
+  }
+  return enabled.every((ep) => extractRegistrableDomain(ep.origin) === mirrorDomain);
 }

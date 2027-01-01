@@ -43,6 +43,7 @@ import {
 } from "./protocol";
 
 export const UI_BRIDGE_CHANNEL_TAG = "nocket_wallet_ui_v1" as const;
+export const UI_WATCH_PORT_NAME = "nocket_wallet_ui_watch_v1" as const;
 
 export interface SerializedWatchState {
   readonly firstNames: readonly string[];

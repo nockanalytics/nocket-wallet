@@ -48,6 +48,15 @@ export function PrivacyStatusStrip({ model }: PrivacyStatusStripProps) {
           </span>
         </div>
       </div>
+      {model.sharedOperatorWarning !== null ? (
+        <p
+          role="note"
+          data-testid="shared-operator-warning"
+          className="mt-2 rounded border border-amber-800/80 bg-amber-950/50 p-1.5 text-[10px] leading-snug text-amber-200"
+        >
+          {model.sharedOperatorWarning}
+        </p>
+      ) : null}
     </section>
   );
 }

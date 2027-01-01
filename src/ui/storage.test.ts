@@ -6,6 +6,7 @@ import {
   reduceUtxo,
   type AccountUtxoState,
 } from "../kernel/utxo";
+import { deriveUtxoCacheKey } from "../vault/crypto";
 import { VAULT_STORAGE_KEY } from "../vault/storage";
 import {
   ChromeLocalUtxoStateStore,
@@ -225,5 +226,94 @@ describe("SettingsStorage & PersistentUtxoStateStore fail-closed molding", () =>
     expect(backing.has(hashedKey)).toBe(false);
     expect(backing.has(VAULT_STORAGE_KEY)).toBe(true);
     expect(backing.has(SETTINGS_STORAGE_KEY)).toBe(true);
+  });
+
+  it("encrypted_utxo_cache_v2_roundtrip_and_tamper_refusal: encrypts AccountUtxoState at rest with AES-256-GCM AAD and refuses tamper or plaintext downgrade", async () => {
+    const accountPkh = "9yPePjfWAdUnzaQKyxcRXKRa5PpUzKKEwtpECBZsUYt9Jd7egSDEWoV";
+    const otherAccountPkh = "6RJZqW9NfrBuvakJ8fMcoH4Qb6A24Soxbp1SELkHW1PnoA6wPU5Hqvr";
+    const provenance = "mainnet|https://snapshots.nockanalytics.com|2|https://grpc.nockanalytics.com,https://rpc.nockchain.net";
+    const firstName = "6ejfvkjpAaoCeXECbp6iMKWJBEyiCeM7NQbbFge9s2ijboN7LvVT5c4";
+    const lastName = "CTs3kPyohQtWTGjiAkQeXi4sj6i5cydkwfHWGupkUYSZLDvdLVxr8Ag";
+    const noteId = `${firstName}:${lastName}`;
+
+    let state: AccountUtxoState = createEmptyAccountUtxoState(accountPkh, provenance);
+    const rec = reduceUtxo(state, {
+      type: "reconcile",
+      quorum: {
+        ok: true,
+        height: 210_000n,
+        blockId: "BlockHash210000",
+        notesByFirstName: new Map([
+          [
+            firstName,
+            [
+              {
+                noteId,
+                version: 1,
+                originPage: 200_000n,
+                nameFirst: firstName,
+                nameLast: lastName,
+                assetsNicks: 10n * NICKS_PER_NOCK,
+                noteData: [],
+                protoNoteB64: "AA==",
+                lockKind: "simple",
+              },
+            ],
+          ],
+        ]),
+      },
+      expectedProvenance: provenance,
+      watchedFirstNames: [firstName],
+      nowMs: 1_700_000_000_000,
+    });
+    if (!rec.ok) throw new Error("reconcile failed");
+    state = rec.state;
+
+    const salt = new Uint8Array(32).fill(7);
+    const cacheKey = await deriveUtxoCacheKey("test-vault-password-123!", salt, 100_000);
+    const cacheKeyDifferentIter = await deriveUtxoCacheKey("test-vault-password-123!", salt, 100_001);
+    const { area, backing } = makeMockChromeArea();
+    const chromeStore = new ChromeLocalUtxoStateStore(area);
+    chromeStore.setCacheKeyProvider(() => cacheKey);
+
+    await chromeStore.setState(accountPkh, state);
+    const hashedKey = await computeUtxoStorageKey(accountPkh);
+    const rawStored = backing.get(hashedKey) as Record<string, unknown>;
+    expect(rawStored["version"]).toBe(2);
+    expect(typeof rawStored["ivB64"]).toBe("string");
+    expect(typeof rawStored["ctB64"]).toBe("string");
+
+    // Different PBKDF2 iteration count derives a distinct key (fails decryption cleanly)
+    chromeStore.setCacheKeyProvider(() => cacheKeyDifferentIter);
+    await expect(chromeStore.getState(accountPkh)).rejects.toThrow(UtxoStorageError);
+    chromeStore.setCacheKeyProvider(() => cacheKey);
+
+    // Zero plaintext PKH, firstName, lastName, or blockId on disk
+    const diskJson = JSON.stringify(rawStored);
+    expect(diskJson).not.toContain(accountPkh);
+    expect(diskJson).not.toContain(firstName);
+    expect(diskJson).not.toContain(lastName);
+    expect(diskJson).not.toContain("BlockHash210000");
+
+    // Decrypts cleanly for matching accountPkh
+    const loaded = await chromeStore.getState(accountPkh);
+    expect(loaded.accountId).toBe(accountPkh);
+    expect(loaded.lastReconciledHeight).toBe(210_000n);
+    expect(loaded.notes.get(noteId)?.note.assetsNicks).toBe(10n * NICKS_PER_NOCK);
+
+    // Cross-account ciphertext swap fails closed via AAD commitment
+    const otherKey = await computeUtxoStorageKey(otherAccountPkh);
+    backing.set(otherKey, rawStored);
+    await expect(chromeStore.getState(otherAccountPkh)).rejects.toThrow(UtxoStorageError);
+
+    // Tampered ciphertext fails closed
+    const ctB64 = String(rawStored["ctB64"]);
+    const tamperedCt = (ctB64.startsWith("A") ? "B" : "A") + ctB64.slice(1);
+    backing.set(hashedKey, { ...rawStored, ctB64: tamperedCt });
+    await expect(chromeStore.getState(accountPkh)).rejects.toThrow(UtxoStorageError);
+
+    // Plaintext v1 downgrade while cacheKeyProvider is bound fails closed
+    backing.set(hashedKey, { version: 1, accountId: accountPkh, provenance, notes: [], reservations: [], activities: [] });
+    await expect(chromeStore.getState(accountPkh)).rejects.toThrow(UtxoStorageError);
   });
 });

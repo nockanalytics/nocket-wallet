@@ -31,6 +31,12 @@ export interface EncryptedVaultEnvelope {
   readonly ctB64: string;
 }
 
+export interface EncryptedUtxoCacheEnvelope {
+  readonly version: 2;
+  readonly ivB64: string;
+  readonly ctB64: string;
+}
+
 export type VaultEnvelopeAadMeta = Pick<
   EncryptedVaultEnvelope,
   "version" | "kdf" | "iterations" | "saltB64"
@@ -251,6 +257,151 @@ export async function encryptWithDerivedKey(
   }
 }
 
+export function buildUtxoCacheAad(storageKey: string): Uint8Array<ArrayBuffer> {
+  return toArrayBufferCopy(new TextEncoder().encode(`nocket-wallet-utxo-cache|v=2|key=${storageKey}`));
+}
+
+export function isValidEncryptedUtxoCacheEnvelope(raw: unknown): raw is EncryptedUtxoCacheEnvelope {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return false;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (Object.keys(obj).length !== 3 || obj["version"] !== 2) {
+    return false;
+  }
+  const ivB64 = obj["ivB64"];
+  const ctB64 = obj["ctB64"];
+  if (typeof ivB64 !== "string" || typeof ctB64 !== "string") {
+    return false;
+  }
+  const ivBytes = base64ToBytes(ivB64);
+  const ctBytes = base64ToBytes(ctB64);
+  return (
+    ivBytes !== null &&
+    ivBytes.length === VAULT_IV_BYTES &&
+    ctBytes !== null &&
+    ctBytes.length >= VAULT_MIN_CT_BYTES
+  );
+}
+
+/**
+ * Derive a domain-separated non-extractable 256-bit AES-GCM subkey for encrypting cached
+ * UTXO state at rest in `chrome.storage.local` (distinct from the vault encryption key).
+ */
+export async function deriveUtxoCacheKey(
+  password: string,
+  saltBytes: Uint8Array,
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS
+): Promise<CryptoKey> {
+  if (saltBytes.length !== VAULT_SALT_BYTES) {
+    throw new VaultError("invalid_password_or_corrupt_vault", "Invalid KDF salt length");
+  }
+  const prefix = new TextEncoder().encode("nocket-wallet-utxo-cache-v1|");
+  const domainInput = new Uint8Array(prefix.length + saltBytes.length);
+  domainInput.set(prefix, 0);
+  domainInput.set(saltBytes, prefix.length);
+  const cacheSalt = new Uint8Array(await crypto.subtle.digest("SHA-256", domainInput));
+  return deriveVaultKey(password, cacheSalt, iterations);
+}
+
+/**
+ * Decrypt an `EncryptedVaultEnvelope` on demand using an already-derived non-extractable
+ * `sessionKey` (avoids holding plaintext mnemonics in memory across an unlocked session).
+ */
+export async function decryptWithDerivedKey(
+  key: CryptoKey,
+  envelope: EncryptedVaultEnvelope
+): Promise<string> {
+  if (!isValidEncryptedVaultEnvelope(envelope)) {
+    throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
+  }
+  const ivBytes = base64ToBytes(envelope.ivB64);
+  const ctBytes = base64ToBytes(envelope.ctB64);
+  if (ivBytes === null || ctBytes === null) {
+    throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
+  }
+  const aad = buildVaultAad({
+    version: envelope.version,
+    kdf: envelope.kdf,
+    iterations: envelope.iterations,
+    saltB64: envelope.saltB64,
+  });
+  let plaintextBytes: Uint8Array | null = null;
+  try {
+    const ptBuf = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: toArrayBufferCopy(ivBytes),
+        additionalData: aad,
+      },
+      key,
+      toArrayBufferCopy(ctBytes)
+    );
+    plaintextBytes = new Uint8Array(ptBuf);
+    return new TextDecoder("utf-8", { fatal: true }).decode(plaintextBytes);
+  } catch {
+    throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
+  } finally {
+    if (plaintextBytes !== null) {
+      plaintextBytes.fill(0);
+    }
+  }
+}
+
+export async function encryptUtxoCachePayload(
+  key: CryptoKey,
+  storageKey: string,
+  plaintext: string
+): Promise<EncryptedUtxoCacheEnvelope> {
+  const ivBytes = randomBytes(VAULT_IV_BYTES);
+  const { view: plaintextBytes, backing: plaintextBacking } = encodeUtf8Zeroable(plaintext);
+  const aad = buildUtxoCacheAad(storageKey);
+  try {
+    const ctBuf = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: ivBytes, additionalData: aad },
+      key,
+      plaintextBytes
+    );
+    return Object.freeze({
+      version: 2 as const,
+      ivB64: bytesToBase64(ivBytes),
+      ctB64: bytesToBase64(new Uint8Array(ctBuf)),
+    });
+  } finally {
+    plaintextBacking.fill(0);
+  }
+}
+
+export async function decryptUtxoCachePayload(
+  key: CryptoKey,
+  storageKey: string,
+  raw: unknown
+): Promise<string> {
+  if (!isValidEncryptedUtxoCacheEnvelope(raw)) {
+    throw new Error("Stored UTXO cache envelope is corrupt");
+  }
+  const ivBytes = base64ToBytes(raw.ivB64);
+  const ctBytes = base64ToBytes(raw.ctB64);
+  if (ivBytes === null || ctBytes === null) {
+    throw new Error("Stored UTXO cache envelope encoding is invalid");
+  }
+  const aad = buildUtxoCacheAad(storageKey);
+  let plaintextBytes: Uint8Array | null = null;
+  try {
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: toArrayBufferCopy(ivBytes), additionalData: aad },
+      key,
+      toArrayBufferCopy(ctBytes)
+    );
+    plaintextBytes = new Uint8Array(ptBuf);
+    return new TextDecoder("utf-8", { fatal: true }).decode(plaintextBytes);
+  } finally {
+    if (plaintextBytes !== null) {
+      plaintextBytes.fill(0);
+    }
+  }
+}
+
 /**
  * Encrypt a brand-new vault payload with fresh 32-byte salt and 12-byte IV.
  */
@@ -261,6 +412,7 @@ export async function encryptVaultPayload(
 ): Promise<{
   readonly envelope: EncryptedVaultEnvelope;
   readonly sessionKey: CryptoKey;
+  readonly utxoCacheKey: CryptoKey;
 }> {
   validateNewPassword(password);
   if (
@@ -276,7 +428,10 @@ export async function encryptVaultPayload(
 
   const saltBytes = randomBytes(VAULT_SALT_BYTES);
   const saltB64 = bytesToBase64(saltBytes);
-  const sessionKey = await deriveVaultKey(password, saltBytes, iterations);
+  const [sessionKey, utxoCacheKey] = await Promise.all([
+    deriveVaultKey(password, saltBytes, iterations),
+    deriveUtxoCacheKey(password, saltBytes, iterations),
+  ]);
   const meta: VaultEnvelopeAadMeta = {
     version: 1,
     kdf: "pbkdf2-sha256",
@@ -284,7 +439,7 @@ export async function encryptVaultPayload(
     saltB64,
   };
   const envelope = await encryptWithDerivedKey(sessionKey, meta, plaintext);
-  return { envelope, sessionKey };
+  return { envelope, sessionKey, utxoCacheKey };
 }
 
 /**
@@ -298,6 +453,7 @@ export async function decryptVaultPayload(
 ): Promise<{
   readonly plaintext: string;
   readonly sessionKey: CryptoKey;
+  readonly utxoCacheKey: CryptoKey;
 }> {
   if (typeof password !== "string" || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
     throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
@@ -307,39 +463,12 @@ export async function decryptVaultPayload(
   }
 
   const saltBytes = base64ToBytes(envelope.saltB64);
-  const ivBytes = base64ToBytes(envelope.ivB64);
-  const ctBytes = base64ToBytes(envelope.ctB64);
-  if (saltBytes === null || ivBytes === null || ctBytes === null) {
+  if (saltBytes === null) {
     throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
   }
 
   const sessionKey = await deriveVaultKey(password, saltBytes, envelope.iterations);
-  const aad = buildVaultAad({
-    version: envelope.version,
-    kdf: envelope.kdf,
-    iterations: envelope.iterations,
-    saltB64: envelope.saltB64,
-  });
-
-  let plaintextBytes: Uint8Array | null = null;
-  try {
-    const ptBuf = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv: toArrayBufferCopy(ivBytes),
-        additionalData: aad,
-      },
-      sessionKey,
-      toArrayBufferCopy(ctBytes)
-    );
-    plaintextBytes = new Uint8Array(ptBuf);
-    const plaintext = new TextDecoder("utf-8", { fatal: true }).decode(plaintextBytes);
-    return { plaintext, sessionKey };
-  } catch {
-    throw new VaultError("invalid_password_or_corrupt_vault", "Invalid password or corrupt vault");
-  } finally {
-    if (plaintextBytes !== null) {
-      plaintextBytes.fill(0);
-    }
-  }
+  const plaintext = await decryptWithDerivedKey(sessionKey, envelope);
+  const utxoCacheKey = await deriveUtxoCacheKey(password, saltBytes, envelope.iterations);
+  return { plaintext, sessionKey, utxoCacheKey };
 }

@@ -525,9 +525,9 @@ describe("UI store & runtime integration (node, real WASM)", () => {
       await runtime.boot();
 
       runtime.dispatch({ type: "start_import" });
-      runtime.dispatch({ type: "update_import_mnemonic", mnemonic: TEST_MNEMONIC });
       runtime.dispatch({
         type: "submit_onboarding_password",
+        mnemonic: TEST_MNEMONIC,
         password: TEST_PASSWORD,
         confirmPassword: TEST_PASSWORD,
       });

@@ -37,10 +37,10 @@ export class ChromeLocalVaultStorage implements VaultStorage {
 
   async getEnvelope(): Promise<EncryptedVaultEnvelope | null> {
     const result = await this.area.get(this.key);
-    const raw: unknown = result[this.key];
-    if (raw === undefined || raw === null) {
+    if (!Object.prototype.hasOwnProperty.call(result, this.key) || result[this.key] === undefined) {
       return null;
     }
+    const raw: unknown = result[this.key];
     if (!isValidEncryptedVaultEnvelope(raw)) {
       throw new VaultError("invalid_password_or_corrupt_vault", "Stored vault envelope is corrupt");
     }

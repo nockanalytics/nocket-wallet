@@ -114,14 +114,22 @@ describe("view-model pure presentation & challenge helpers", () => {
       { ...DEFAULT_WALLET_SETTINGS, decoyCount: 8 },
       null
     );
-    expect(singleStrip.filterScanLabel).toBe("Local filter scan · 0 address queries");
+    expect(singleStrip.filterScanLabel).toBe("Local filters · decoy-covered RPC sync");
     expect(singleStrip.decoyLabel).toBe("Decoys: 8");
     expect(singleStrip.tipLabel).toBe("PoW verified tip #123456");
     expect(singleStrip.anchorLabel).toBe("Bootstrap anchor #100000 · Mirror-pinned");
     expect(singleStrip.rpcHealthLabel).toBe("1/1 · single RPC (no quorum)");
     expect(singleStrip.rpcTone).toBe("amber");
+    expect(singleStrip.sharedOperatorWarning).not.toBeNull();
 
-    // Multi-RPC 2/2 quorum shows green
+    const zeroDecoyStrip = derivePrivacyStripModel(
+      makeVerifiedSnapshot(),
+      { ...DEFAULT_WALLET_SETTINGS, decoyCount: 0 },
+      null
+    );
+    expect(zeroDecoyStrip.filterScanLabel).toBe("Local filters · direct RPC sync (0 decoys)");
+
+    // Multi-RPC 2/2 quorum shows green and clears shared-operator single-RPC warning
     const quorumStrip = derivePrivacyStripModel(
       makeVerifiedSnapshot(),
       {
@@ -134,6 +142,7 @@ describe("view-model pure presentation & challenge helpers", () => {
     );
     expect(quorumStrip.rpcHealthLabel).toBe("2 RPCs · 2/2 quorum");
     expect(quorumStrip.rpcTone).toBe("green");
+    expect(quorumStrip.sharedOperatorWarning).toBeNull();
 
     // Fail-closed tip label + red precedence: requiredK === 1 with active tamper/error MUST stay "red" (never downgraded to "amber")
     const tamperedStrip = derivePrivacyStripModel(

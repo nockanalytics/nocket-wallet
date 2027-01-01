@@ -6,7 +6,11 @@
  * Does NOT duplicate the `selectCanSend` send-allowed predicate (owned exclusively by `store.ts`).
  */
 
-import type { DecoyCount, WalletSettings } from "../kernel/settings";
+import {
+  hasSharedOperatorSingleRpc,
+  type DecoyCount,
+  type WalletSettings,
+} from "../kernel/settings";
 import type { SyncSnapshot } from "../kernel/transport";
 import {
   extractVerifiedTipHeight,
@@ -51,6 +55,7 @@ export interface PrivacyStripModel {
   readonly anchorLabel: string;
   readonly rpcHealthLabel: string;
   readonly rpcTone: StatusTone;
+  readonly sharedOperatorWarning: string | null;
 }
 
 const BANNER_COPY: Record<IntegrityBannerKind, IntegrityBannerModel> = {
@@ -177,6 +182,12 @@ export function classifyIntegrityBanner(
   return BANNER_COPY[SYNC_STATE_TO_BANNER[syncSnapshot.state]];
 }
 
+export const SHARED_OPERATOR_SINGLE_RPC_WARNING =
+  "Single-operator trust: the filter mirror and all enabled RPC endpoint(s) share the same operator domain. Enable an independent RPC operator for quorum verification.";
+
+export const HIGH_FEE_WARNING_COPY =
+  "Warning: this network fee is unusually high (exceeds max(10× minimum fee, 1 NOCK) or exceeds the send amount). Confirm that you intend to pay this fee.";
+
 export function derivePrivacyStripModel(
   syncSnapshot: SyncSnapshot,
   settings: WalletSettings,
@@ -220,13 +231,20 @@ export function derivePrivacyStripModel(
     rpcTone = "amber";
   }
 
+  const sharedOperator = hasSharedOperatorSingleRpc(settings);
+  const filterScanLabel =
+    settings.decoyCount > 0
+      ? "Local filters · decoy-covered RPC sync"
+      : "Local filters · direct RPC sync (0 decoys)";
+
   return Object.freeze({
-    filterScanLabel: "Local filter scan · 0 address queries",
+    filterScanLabel,
     decoyLabel: `Decoys: ${settings.decoyCount}`,
     tipLabel,
     anchorLabel,
     rpcHealthLabel,
     rpcTone,
+    sharedOperatorWarning: sharedOperator ? SHARED_OPERATOR_SINGLE_RPC_WARNING : null,
   });
 }
 

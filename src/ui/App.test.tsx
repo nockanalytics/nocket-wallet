@@ -170,6 +170,12 @@ async function seedUnlockedRuntime(opts?: {
     setTimeout(cb: () => void, ms: number): unknown;
     clearTimeout(handle: unknown): void;
   };
+  readonly seedUtxoState?: (ctx: {
+    readonly accountPkh: string;
+    readonly recipientPkh: string;
+    readonly simpleFirstName: string;
+    readonly coinbaseFirstName: string;
+  }) => ReturnType<typeof createEmptyAccountUtxoState>;
 }): Promise<{
   readonly runtime: WalletRuntime;
   readonly fake: FakeTransportController;
@@ -193,6 +199,18 @@ async function seedUnlockedRuntime(opts?: {
   });
   const { account } = await seedVault.importVault(TEST_MNEMONIC, TEST_PASSWORD);
   const recipient = await seedVault.addAccount("Recipient");
+  if (opts?.seedUtxoState !== undefined) {
+    utxoStore.setCacheKeyProvider(() => seedVault.getUtxoCacheKey());
+    await utxoStore.setState(
+      account.pkh,
+      opts.seedUtxoState({
+        accountPkh: account.pkh,
+        recipientPkh: recipient.pkh,
+        simpleFirstName: account.simpleFirstName,
+        coinbaseFirstName: account.coinbaseFirstName,
+      })
+    );
+  }
   seedVault.lock();
 
   const initialSnap = makeVerifiedSnap(210_000n, "Block210000", [
@@ -309,37 +327,40 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
 
     const { unmount } = render(<WalletApp runtime={runtime} surface="popup" />);
 
-    // --- 1. Import path: verify presence on OnboardingDraft, then absence on Cancel ---
+    // --- 1. Import path: mnemonic stays in local component state (NEVER in WalletUiState) and clears on Cancel ---
     fireEvent.click(screen.getByRole("button", { name: "Import Recovery Phrase" }));
-    fireEvent.change(screen.getByTestId("import-mnemonic-input"), {
+    const importInput1 = screen.getByTestId("import-mnemonic-input") as HTMLTextAreaElement;
+    fireEvent.change(importInput1, {
       target: { value: TEST_MNEMONIC },
     });
+    expect(importInput1.value).toBe(TEST_MNEMONIC);
     const afterPaste = runtime.getSnapshot();
     expect(afterPaste.phase).toBe("onboarding");
     if (afterPaste.phase === "onboarding") {
       expect(afterPaste.onboarding.step).toBe("import");
       if (afterPaste.onboarding.step === "import") {
-        expect(afterPaste.onboarding.mnemonic).toBe(TEST_MNEMONIC);
         expect(afterPaste.onboarding.idleEpoch).toBeGreaterThan(0);
       }
     }
+    expect(serializeForSecretScan(afterPaste)).not.toContain("abandon");
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     const afterCancel = runtime.getSnapshot();
     expect(afterCancel.phase === "onboarding" && afterCancel.onboarding.step === "choose").toBe(true);
     expect(serializeForSecretScan(afterCancel)).not.toContain("abandon");
 
-    // --- 2. Import path: verify presence then idle timeout wipe ---
+    // --- 2. Import path: idle timeout resets onboarding to choose & clears local input ---
     fireEvent.click(screen.getByRole("button", { name: "Import Recovery Phrase" }));
-    fireEvent.change(screen.getByTestId("import-mnemonic-input"), {
+    const importInput2 = screen.getByTestId("import-mnemonic-input") as HTMLTextAreaElement;
+    fireEvent.change(importInput2, {
       target: { value: TEST_MNEMONIC },
     });
+    expect(importInput2.value).toBe(TEST_MNEMONIC);
     const beforeTimeout = runtime.getSnapshot();
     expect(
-      beforeTimeout.phase === "onboarding" &&
-        beforeTimeout.onboarding.step === "import" &&
-        beforeTimeout.onboarding.mnemonic === TEST_MNEMONIC
+      beforeTimeout.phase === "onboarding" && beforeTimeout.onboarding.step === "import"
     ).toBe(true);
+    expect(serializeForSecretScan(beforeTimeout)).not.toContain("abandon");
     expect(idleCb).not.toBeNull();
     if (idleCb !== null) {
       const fireIdle = idleCb as () => void;
@@ -351,16 +372,16 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     expect(afterTimeout.phase === "onboarding" && afterTimeout.onboarding.step === "choose").toBe(true);
     expect(serializeForSecretScan(afterTimeout)).not.toContain("abandon");
 
-    // --- 3. Import path: verify presence then unmount wipe ---
+    // --- 3. Import path: unmount wipes onboarding state ---
     fireEvent.click(screen.getByRole("button", { name: "Import Recovery Phrase" }));
-    fireEvent.change(screen.getByTestId("import-mnemonic-input"), {
+    const importInput3 = screen.getByTestId("import-mnemonic-input") as HTMLTextAreaElement;
+    fireEvent.change(importInput3, {
       target: { value: TEST_MNEMONIC },
     });
+    expect(importInput3.value).toBe(TEST_MNEMONIC);
     const beforeUnmount = runtime.getSnapshot();
     expect(
-      beforeUnmount.phase === "onboarding" &&
-        beforeUnmount.onboarding.step === "import" &&
-        beforeUnmount.onboarding.mnemonic === TEST_MNEMONIC
+      beforeUnmount.phase === "onboarding" && beforeUnmount.onboarding.step === "import"
     ).toBe(true);
     unmount();
     const afterUnmount = runtime.getSnapshot();
@@ -418,60 +439,56 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
 
   it("home_exact_bigint_balances_and_privacy_strip: renders exact BigInt Available, Maturing, Pending (> 2^53) and interpolated privacy strip", async () => {
     const settings = { ...DEFAULT_WALLET_SETTINGS, decoyCount: 8 as const };
-    const {
-      runtime,
-      fake,
-      utxoStore,
-      accountPkh,
-      recipientPkh,
-      simpleFirstName,
-      coinbaseFirstName,
-    } = await seedUnlockedRuntime({ settings });
-
     const provenance = computeNetworkProvenance(settings);
     const availableNicks = 10n ** 18n + 7n;
     const maturingNicks = 10n ** 17n + 3n;
     const pendingNicks = 65_537n;
 
-    const noteAvail = makeNote(simpleFirstName, 101n, availableNicks, 100_000n, "simple");
-    const noteMaturing = makeNote(coinbaseFirstName, 102n, maturingNicks, 123_400n, "coinbase");
-    const notePending = makeNote(simpleFirstName, 103n, pendingNicks, 100_000n, "simple");
+    let noteAvail!: SpendableNote;
+    let noteMaturing!: SpendableNote;
+    let notePending!: SpendableNote;
 
-    // Pre-seed reconciled + 1 reserved in_flight note in utxoStore
-    let st = createEmptyAccountUtxoState(accountPkh, provenance);
-    const rec = reduceUtxo(st, {
-      type: "reconcile",
-      quorum: {
-        ok: true,
-        height: 123_456n,
-        blockId: "Block123456",
-        notesByFirstName: new Map([
-          [simpleFirstName, [noteAvail, notePending]],
-          [coinbaseFirstName, [noteMaturing]],
-        ]),
+    const { runtime, fake, simpleFirstName, coinbaseFirstName } = await seedUnlockedRuntime({
+      settings,
+      seedUtxoState: ({ accountPkh, recipientPkh, simpleFirstName: sFn, coinbaseFirstName: cFn }) => {
+        noteAvail = makeNote(sFn, 101n, availableNicks, 100_000n, "simple");
+        noteMaturing = makeNote(cFn, 102n, maturingNicks, 123_400n, "coinbase");
+        notePending = makeNote(sFn, 103n, pendingNicks, 100_000n, "simple");
+
+        const rec = reduceUtxo(createEmptyAccountUtxoState(accountPkh, provenance), {
+          type: "reconcile",
+          quorum: {
+            ok: true,
+            height: 123_456n,
+            blockId: "Block123456",
+            notesByFirstName: new Map([
+              [sFn, [noteAvail, notePending]],
+              [cFn, [noteMaturing]],
+            ]),
+          },
+          expectedProvenance: provenance,
+          watchedFirstNames: [sFn, cFn],
+          nowMs: 1_700_000_000_000,
+        });
+        if (!rec.ok) throw new Error("reconcile failed");
+
+        const res = reduceUtxo(rec.state, {
+          type: "reserve",
+          txId: "PendingTx1",
+          noteIds: [notePending.noteId],
+          recipientPkh,
+          amountNicks: 30_000n,
+          feeNicks: 35_537n,
+          changeNicks: 0n,
+          verifiedTipHeight: 123_456n,
+          coinbaseTimelockBlocks: 100n,
+          expectedProvenance: provenance,
+          nowMs: 1_700_000_001_000,
+        });
+        if (!res.ok) throw new Error("reserve failed");
+        return res.state;
       },
-      expectedProvenance: provenance,
-      watchedFirstNames: [simpleFirstName, coinbaseFirstName],
-      nowMs: 1_700_000_000_000,
     });
-    if (!rec.ok) throw new Error("reconcile failed");
-    st = rec.state;
-
-    const res = reduceUtxo(st, {
-      type: "reserve",
-      txId: "PendingTx1",
-      noteIds: [notePending.noteId],
-      recipientPkh,
-      amountNicks: 30_000n,
-      feeNicks: 35_537n,
-      changeNicks: 0n,
-      verifiedTipHeight: 123_456n,
-      coinbaseTimelockBlocks: 100n,
-      expectedProvenance: provenance,
-      nowMs: 1_700_000_001_000,
-    });
-    if (!res.ok) throw new Error("reserve failed");
-    await utxoStore.setState(accountPkh, res.state);
 
     fake.setQuorumResult({
       ok: true,
@@ -523,7 +540,7 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     );
 
     const stripText = screen.getByTestId("privacy-status-strip").textContent ?? "";
-    expect(stripText).toContain("Local filter scan · 0 address queries");
+    expect(stripText).toContain("Local filters · decoy-covered RPC sync");
     expect(stripText).toContain("Decoys: 8");
     expect(stripText).toContain("PoW verified tip #123456");
     expect(stripText).toContain("Bootstrap anchor #100000 · Mirror-pinned");
@@ -754,21 +771,45 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
       expectedFloor.exactNock
     );
 
-    // 2. Broadcast failure across all RPCs -> rolls UI balance cleanly back to 20 NOCK Available
+    // 2. Custom fee unit toggle clears raw feeInput (prevents 65,536x fee burn)
+    fireEvent.click(screen.getByLabelText("Custom fee override"));
+    fireEvent.change(screen.getByTestId("send-fee-input"), { target: { value: "300000" } });
+    expect((screen.getByTestId("send-fee-input") as HTMLInputElement).value).toBe("300000");
+    fireEvent.change(screen.getByTestId("send-fee-unit-select"), { target: { value: "nock" } });
+    expect((screen.getByTestId("send-fee-input") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByLabelText("Custom fee override"));
+
+    // 3. High-fee warning & acknowledgement gate when feeNicks > amountNicks (2 NOCK < 3.9375 NOCK min fee)
     fireEvent.change(screen.getByTestId("send-amount-input"), { target: { value: "2" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("send-estimate-preview")).toBeTruthy();
+      expect((screen.getByTestId("review-send-button") as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId("review-send-button"));
+    await waitFor(() => expect(screen.getByTestId("send-review-step")).toBeTruthy());
+    expect(screen.getByTestId("high-fee-warning")).toBeTruthy();
+    expect((screen.getByTestId("confirm-sign-send-button") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("confirm-high-fee-checkbox"));
+    expect((screen.getByTestId("confirm-sign-send-button") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(screen.getByTestId("send-amount-input")).toBeTruthy());
+
+    // 4. Definitive broadcast failure across all RPCs -> rolls UI balance cleanly back to 20 NOCK Available
+    fireEvent.change(screen.getByTestId("send-amount-input"), { target: { value: "5" } });
     await waitFor(() => expect(screen.getByTestId("send-estimate-preview")).toBeTruthy());
 
     fake.setBroadcastHandler(async () => ({
       acceptedCount: 0,
       requiredK: 2,
       perUpstream: [
-        { origin: "https://grpc.nockanalytics.com", ok: false, error: "rejected-1" },
-        { origin: "https://rpc.nockchain.net", ok: false, error: "rejected-2" },
+        { origin: "https://grpc.nockanalytics.com", ok: false, error: "operator_error:poke_failed" },
+        { origin: "https://rpc.nockchain.net", ok: false, error: "operator_error:invalid_request" },
       ],
     }));
 
     fireEvent.click(screen.getByTestId("review-send-button"));
     await waitFor(() => expect(screen.getByTestId("send-review-step")).toBeTruthy());
+    expect(screen.queryByTestId("high-fee-warning")).toBeNull();
     fireEvent.click(screen.getByTestId("confirm-sign-send-button"));
 
     await waitFor(() => expect(screen.getByTestId("send-result-step")).toBeTruthy());
@@ -782,7 +823,7 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     );
     expect(screen.getByTestId("balance-pending-nicks").textContent).toBe("0 nicks");
 
-    // 3. 2/2 broadcast success + Check Confirmation polling -> Confirmed
+    // 5. 2/2 broadcast success + Check Confirmation polling -> Confirmed
     fake.setBroadcastHandler(async () => ({
       acceptedCount: 2,
       requiredK: 2,
@@ -797,8 +838,11 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     fireEvent.change(screen.getByTestId("send-recipient-input"), {
       target: { value: recipientPkh },
     });
-    fireEvent.change(screen.getByTestId("send-amount-input"), { target: { value: "2" } });
-    await waitFor(() => expect(screen.getByTestId("send-estimate-preview")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("send-amount-input"), { target: { value: "5" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("send-estimate-preview")).toBeTruthy();
+      expect((screen.getByTestId("review-send-button") as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId("review-send-button"));
     await waitFor(() => expect(screen.getByTestId("send-review-step")).toBeTruthy());
     fireEvent.click(screen.getByTestId("confirm-sign-send-button"));
@@ -817,40 +861,42 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
   });
 
   it("settings_rpc_quorum_decoys_and_reset_preserves_vault: edits RPC/decoys/autoLock, warns on pending tx, resets verifier while vault remains intact", async () => {
-    const { runtime, fake, vaultStorage, utxoStore, accountPkh, recipientPkh, simpleFirstName } =
-      await seedUnlockedRuntime();
-
-    // Seed 1 pending reservation so Settings shows the pending-tx warning before reset
     const provenance = computeNetworkProvenance(DEFAULT_WALLET_SETTINGS);
-    const note = makeNote(simpleFirstName, 401n, 10n * NICKS_PER_NOCK);
-    const rec = reduceUtxo(createEmptyAccountUtxoState(accountPkh, provenance), {
-      type: "reconcile",
-      quorum: {
-        ok: true,
-        height: 210_000n,
-        blockId: "Block210000",
-        notesByFirstName: new Map([[simpleFirstName, [note]]]),
-      },
-      expectedProvenance: provenance,
-      watchedFirstNames: [simpleFirstName],
-      nowMs: 1_700_000_000_000,
-    });
-    if (!rec.ok) throw new Error("reconcile failed");
-    const res = reduceUtxo(rec.state, {
-      type: "reserve",
-      txId: "TxPendingReset1",
-      noteIds: [note.noteId],
-      recipientPkh,
-      amountNicks: 2n * NICKS_PER_NOCK,
-      feeNicks: 262_144n,
-      changeNicks: 8n * NICKS_PER_NOCK - 262_144n,
-      verifiedTipHeight: 210_000n,
-      coinbaseTimelockBlocks: 100n,
-      expectedProvenance: provenance,
-      nowMs: 1_700_000_001_000,
-    });
-    if (!res.ok) throw new Error("reserve failed");
-    await utxoStore.setState(accountPkh, res.state);
+    let note!: SpendableNote;
+    const { runtime, fake, vaultStorage, utxoStore, accountPkh, simpleFirstName } =
+      await seedUnlockedRuntime({
+        seedUtxoState: ({ accountPkh: pkh, recipientPkh, simpleFirstName: sFn }) => {
+          note = makeNote(sFn, 401n, 10n * NICKS_PER_NOCK);
+          const rec = reduceUtxo(createEmptyAccountUtxoState(pkh, provenance), {
+            type: "reconcile",
+            quorum: {
+              ok: true,
+              height: 210_000n,
+              blockId: "Block210000",
+              notesByFirstName: new Map([[sFn, [note]]]),
+            },
+            expectedProvenance: provenance,
+            watchedFirstNames: [sFn],
+            nowMs: 1_700_000_000_000,
+          });
+          if (!rec.ok) throw new Error("reconcile failed");
+          const res = reduceUtxo(rec.state, {
+            type: "reserve",
+            txId: "TxPendingReset1",
+            noteIds: [note.noteId],
+            recipientPkh,
+            amountNicks: 2n * NICKS_PER_NOCK,
+            feeNicks: 262_144n,
+            changeNicks: 8n * NICKS_PER_NOCK - 262_144n,
+            verifiedTipHeight: 210_000n,
+            coinbaseTimelockBlocks: 100n,
+            expectedProvenance: provenance,
+            nowMs: 1_700_000_001_000,
+          });
+          if (!res.ok) throw new Error("reserve failed");
+          return res.state;
+        },
+      });
     fake.setQuorumResult({
       ok: true,
       height: 210_000n,
@@ -902,6 +948,117 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     expect(utxoStore.sizeForTest()).toBe(0);
     // Encrypted vault MUST remain untouched!
     expect(await vaultStorage.getEnvelope()).not.toBeNull();
+
+    runtime.dispose();
+  });
+
+  it("unverified_badge_banner_two_step_reset_and_uncertain_check_confirmation: badges unverified balances, requires two-step banner reset, and offers Check Confirmation on broadcast_uncertain", async () => {
+    const provenance = computeNetworkProvenance(DEFAULT_WALLET_SETTINGS);
+    const initialAmount = 20n * NICKS_PER_NOCK;
+    let note!: SpendableNote;
+    const { runtime, fake, simpleFirstName, coinbaseFirstName, recipientPkh } =
+      await seedUnlockedRuntime({
+        seedUtxoState: ({ accountPkh: pkh, simpleFirstName: sFn, coinbaseFirstName: cFn }) => {
+          note = makeNote(sFn, 501n, initialAmount);
+          const rec = reduceUtxo(createEmptyAccountUtxoState(pkh, provenance), {
+            type: "reconcile",
+            quorum: {
+              ok: true,
+              height: 210_000n,
+              blockId: "Block210000",
+              notesByFirstName: new Map([
+                [sFn, [note]],
+                [cFn, []],
+              ]),
+            },
+            expectedProvenance: provenance,
+            watchedFirstNames: [sFn, cFn],
+            nowMs: 1_700_000_000_000,
+          });
+          if (!rec.ok) throw new Error("reconcile failed");
+          return rec.state;
+        },
+      });
+
+    fake.setQuorumResult({
+      ok: true,
+      height: 210_000n,
+      blockId: "Block210000",
+      notesByFirstName: new Map([
+        [simpleFirstName, [note]],
+        [coinbaseFirstName, []],
+      ]),
+    });
+
+    // Emit syncing (unverified) state -> HomeScreen & ActivityList MUST show explicit badge!
+    fake.emitSync({
+      state: "syncing",
+      tipHeight: null,
+      tipBlockId: null,
+      checkpointHeight: null,
+      checkpointId: null,
+      filterTipHeight: null,
+      watchBalancesByFirstName: new Map(),
+      error: null,
+    });
+
+    render(<WalletApp runtime={runtime} surface="popup" />);
+    fireEvent.change(screen.getByTestId("unlock-password-input"), {
+      target: { value: TEST_PASSWORD },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+    await waitFor(() => expect(screen.getByTestId("home-screen")).toBeTruthy());
+
+    expect(screen.getByTestId("balance-verification-badge").textContent).toBe("Syncing");
+    expect(screen.getAllByTestId("activity-unverified-badge").length).toBeGreaterThanOrEqual(1);
+
+    // Emit tamper_detected -> IntegrityBanner requires 2-step reset (1st click arms, does NOT reset!)
+    fake.emitSync({
+      state: "tamper_detected",
+      tipHeight: null,
+      tipBlockId: null,
+      checkpointHeight: null,
+      checkpointId: null,
+      filterTipHeight: null,
+      watchBalancesByFirstName: new Map(),
+      error: { code: "pow_mismatch", detail: "bad pow", isTamper: true },
+    });
+    await waitFor(() => expect(screen.getByTestId("integrity-halt-banner")).toBeTruthy());
+    expect(screen.getByTestId("balance-verification-badge").textContent).toBe("Unverified");
+    fireEvent.click(screen.getByTestId("banner-reset-arm-button"));
+    expect(fake.getResetCount()).toBe(0);
+    expect(screen.getByTestId("banner-reset-confirm-button")).toBeTruthy();
+
+    // Restore verified state and test broadcast_uncertain renders Check Confirmation button
+    fake.emitSync(
+      makeVerifiedSnap(210_000n, "Block210000", [
+        [simpleFirstName, initialAmount],
+        [coinbaseFirstName, 0n],
+      ])
+    );
+    await waitFor(() =>
+      expect((screen.getByTestId("home-send-button") as HTMLButtonElement).disabled).toBe(false)
+    );
+
+    fake.setBroadcastHandler(async () => {
+      throw new Error("socket closed mid-broadcast");
+    });
+    fireEvent.click(screen.getByTestId("home-send-button"));
+    fireEvent.change(screen.getByTestId("send-recipient-input"), {
+      target: { value: recipientPkh },
+    });
+    fireEvent.change(screen.getByTestId("send-amount-input"), { target: { value: "5" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("send-estimate-preview")).toBeTruthy();
+      expect((screen.getByTestId("review-send-button") as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId("review-send-button"));
+    await waitFor(() => expect(screen.getByTestId("send-review-step")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("confirm-sign-send-button"));
+
+    await waitFor(() => expect(screen.getByTestId("send-result-step")).toBeTruthy());
+    expect(screen.getByTestId("send-result-error")).toBeTruthy();
+    expect(screen.getByTestId("check-tx-accepted-button")).toBeTruthy();
 
     runtime.dispose();
   });

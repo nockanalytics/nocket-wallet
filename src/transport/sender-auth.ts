@@ -46,9 +46,12 @@ export function isAuthorizedOffscreenSender(
   if (expectedExtensionId.length === 0 || expectedOffscreenUrl.length === 0) {
     return false;
   }
+  const expectedOrigin = `chrome-extension://${expectedExtensionId}`;
   return (
     sender.id === expectedExtensionId &&
+    sender.origin === expectedOrigin &&
     sender.tab === undefined &&
+    (sender.frameId === undefined || sender.frameId === 0) &&
     sender.url === expectedOffscreenUrl
   );
 }

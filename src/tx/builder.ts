@@ -10,7 +10,7 @@
  */
 
 import type * as sdkWasm from "@nockbox/iris-sdk/wasm";
-import { GOLDILOCKS_PRIME, parseNicksString } from "../kernel/nicks";
+import { GOLDILOCKS_PRIME, NICKS_PER_NOCK, parseNicksString } from "../kernel/nicks";
 import type { NetworkId } from "../kernel/settings";
 import type { SpendableNote } from "../kernel/transport";
 import {
@@ -90,6 +90,20 @@ const PRIVATE_KEY_BYTES = 32;
 // Upper-bound wire size of one signed PkhSignatureEntry (5-belt hash + 12-belt CheetahPoint +
 // 16-belt SchnorrSignature + protobuf framing) used to bound unsigned sendMax prefixes before signing.
 const SIGNED_PKH_SIG_ENTRY_MAX_BYTES = 420;
+
+/**
+ * High-fee guardrail predicate: flags fees exceeding `max(10 * minimumFeeNicks, 1 NOCK)`
+ * or exceeding the transfer amount itself so UI requires explicit user acknowledgement.
+ */
+export function isHighFee(
+  feeNicks: bigint,
+  minimumFeeNicks: bigint,
+  amountNicks: bigint
+): boolean {
+  const tenXMin = 10n * minimumFeeNicks;
+  const threshold = tenXMin > NICKS_PER_NOCK ? tenXMin : NICKS_PER_NOCK;
+  return feeNicks > threshold || feeNicks > amountNicks;
+}
 
 function validateDraftContext(
   api: IrisWasmApi,
@@ -570,64 +584,72 @@ async function selectAndBuild(
   };
 
   if (ctx.sendMax) {
-    let bestCount: number | null = null;
+    const selectedNotes: PreparedNote[] = [];
     let bestAmountNicks = 0n;
     let bestUnsignedArtifact: VerifiedBuildArtifact | null = null;
     let lastError: TxResult<VerifiedBuildArtifact> = txErr(
       "insufficient_funds",
       "No mature available notes exceed transaction fee"
     );
+    const maxRawTxBytes = req.txLimits?.maxRawTxBytes ?? DEFAULT_MAX_RAW_TX_BYTES;
+    const maxCandidates = Math.min(ctx.sortedNotes.length, ctx.maxTxIo);
 
-    for (let count = 1; count <= maxInputs; count += 1) {
-      const nextNote = ctx.sortedNotes[count - 1];
-      if (
-        ctx.feeOverrideNicks === undefined &&
-        count >= 2 &&
-        nextNote !== undefined &&
-        nextNote.assetsNicks <= ctx.minEngineFeeNicks
-      ) {
-        // Monotonic early-stop: remaining notes are smaller than base engine min_fee.
+    for (let i = 0; i < maxCandidates && selectedNotes.length < maxInputs; i += 1) {
+      const nextNote = ctx.sortedNotes[i];
+      if (nextNote === undefined) {
         break;
       }
-
-      const prepRes = preparePrefix(count);
-      if (!prepRes.ok) {
-        return prepRes;
+      const prepNoteRes = prepareNote(api, ctx, nextNote, req.coinbaseTimelockBlocks, prepCache);
+      if (!prepNoteRes.ok) {
+        return prepNoteRes;
       }
-
-      const candidateRes = await buildPrefixWithSpendBuilders(api, ctx, prepRes.value, null);
+      const candidateNotes = [...selectedNotes, prepNoteRes.value];
+      const candidateRes = await buildPrefixWithSpendBuilders(api, ctx, candidateNotes, null);
       if (!candidateRes.ok) {
         lastError = candidateRes;
         if (candidateRes.code !== "insufficient_funds") {
           return candidateRes;
         }
+        // Before finding the first valid build, accumulate inputs so multiple small notes can
+        // combine to cover the minimum transaction fee.
+        if (bestUnsignedArtifact === null) {
+          selectedNotes.push(prepNoteRes.value);
+        }
         continue;
       }
 
       // Account for per-input signed PkhSignatureEntry wire bytes so unsigned estimateSend
-      // never picks a sendMax prefix that exceeds maxRawTxBytes once signed.
-      const maxRawTxBytes = req.txLimits?.maxRawTxBytes ?? DEFAULT_MAX_RAW_TX_BYTES;
+      // never picks a sendMax set that exceeds maxRawTxBytes once signed.
       const wireCheck = encodeRawTransactionProto(api, candidateRes.value.pbRawTx, req.txLimits);
       if (!wireCheck.ok) {
         if (wireCheck.code === "tx_too_large") {
-          break;
+          if (bestUnsignedArtifact === null) {
+            break;
+          }
+          // Skip an individual large note (e.g. heavy noteData) and still consider smaller ones.
+          continue;
         }
         return wireCheck;
       }
-      if (wireCheck.value.length + count * SIGNED_PKH_SIG_ENTRY_MAX_BYTES > maxRawTxBytes) {
-        break;
+      if (wireCheck.value.length + candidateNotes.length * SIGNED_PKH_SIG_ENTRY_MAX_BYTES > maxRawTxBytes) {
+        if (bestUnsignedArtifact === null) {
+          break;
+        }
+        continue;
       }
 
       const net = candidateRes.value.plan.amountNicks;
-      // Total tie-breaker: strictly greater net wins; exact ties keep smallest `count`.
-      if (bestCount === null || net > bestAmountNicks) {
-        bestCount = count;
+      // Total tie-breaker: strictly greater net wins; exact ties keep smallest input set.
+      // When an individual note (e.g. coinbase note with larger spend condition) does not improve
+      // net output, skip only that note rather than stopping early before smaller simple notes.
+      if (bestUnsignedArtifact === null || net > bestAmountNicks) {
+        selectedNotes.push(prepNoteRes.value);
         bestAmountNicks = net;
         bestUnsignedArtifact = candidateRes.value;
       }
     }
 
-    if (bestCount === null || bestUnsignedArtifact === null) {
+    if (bestUnsignedArtifact === null) {
       return lastError;
     }
 
@@ -635,11 +657,7 @@ async function selectAndBuild(
       return txOk(bestUnsignedArtifact);
     }
 
-    const finalPrep = preparePrefix(bestCount);
-    if (!finalPrep.ok) {
-      return finalPrep;
-    }
-    return buildPrefixWithSpendBuilders(api, ctx, finalPrep.value, signingKeyBytes);
+    return buildPrefixWithSpendBuilders(api, ctx, selectedNotes, signingKeyBytes);
   }
 
   // Normal & self-transfer: find smallest deterministic prefix `m` whose running total

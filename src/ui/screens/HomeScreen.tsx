@@ -138,6 +138,7 @@ export function HomeScreen({ state, surface, dispatch }: HomeScreenProps) {
       <IntegrityBanner
         banner={banner}
         disableReset={state.sendInFlight}
+        pendingReservations={state.utxoState.reservations.size}
         onResetVerifier={() => dispatch({ type: "reset_verifier_requested" })}
       />
 
@@ -146,7 +147,19 @@ export function HomeScreen({ state, surface, dispatch }: HomeScreenProps) {
         className="rounded-xl border border-neutral-800 bg-neutral-900/90 p-3.5"
       >
         <div className="flex items-center justify-between">
-          <span className="text-[11px] uppercase tracking-wide text-neutral-400">Available</span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] uppercase tracking-wide text-neutral-400">Available</span>
+            {!integrity.ok ? (
+              <span
+                data-testid="balance-verification-badge"
+                className="rounded border border-amber-800/80 bg-amber-950/70 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+              >
+                {state.isSyncingNotes || state.syncSnapshot.state === "syncing"
+                  ? "Syncing"
+                  : "Unverified"}
+              </span>
+            ) : null}
+          </div>
           <button
             type="button"
             disabled={state.isSyncingNotes || state.sendInFlight}
@@ -215,7 +228,7 @@ export function HomeScreen({ state, surface, dispatch }: HomeScreenProps) {
 
       <PrivacyStatusStrip model={privacyStrip} />
 
-      <ActivityList activities={state.utxoState.activities} />
+      <ActivityList activities={state.utxoState.activities} isVerified={integrity.ok} />
     </div>
   );
 }
