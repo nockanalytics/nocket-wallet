@@ -9,11 +9,16 @@
  */
 
 import {
+  hasChannelTag,
   OFFSCREEN_CHANNEL_TAG,
   serializeSyncSnapshot,
   type OffscreenResponse,
   type OffscreenSyncSnapshotEvent,
 } from "../transport/protocol";
+import {
+  EXPECTED_SERVICE_WORKER_PATH,
+  isAuthorizedBackgroundSender,
+} from "../transport/sender-auth";
 import type { NocketKernelLimitsLike } from "../transport/molds";
 import {
   OffscreenVerifierHost,
@@ -23,6 +28,7 @@ import {
   type WalletRpcClientLike,
 } from "./host";
 
+export { EXPECTED_SERVICE_WORKER_PATH, isAuthorizedBackgroundSender };
 export const NOCKET_WALLET_OFFSCREEN_VERSION = "0.1.0";
 
 interface VendoredNocketIndexModule {
@@ -48,48 +54,13 @@ interface VendoredNocketWasmModule {
 }
 
 /**
- * Pure Background Service Worker sender authentication gate (`SEC-01`).
- * Rejects popup (`index.html`), sidepanel (`sidepanel.html`), tabs (`sender.tab !== undefined`),
- * iframes (`sender.frameId !== undefined`), documents (`sender.documentId !== undefined`), and
- * foreign extensions (`sender.id !== expectedExtensionId`).
+ * Resolve the expected MV3 Background Service Worker URL without `chrome.runtime.getManifest()`,
+ * which Chrome MV3 intentionally omits inside Offscreen Documents.
  */
-export function isAuthorizedBackgroundSender(
-  sender: chrome.runtime.MessageSender,
-  expectedExtensionId: string,
-  expectedServiceWorkerUrl: string
-): boolean {
-  if (expectedExtensionId.length === 0 || expectedServiceWorkerUrl.length === 0) {
-    return false;
-  }
-  return (
-    sender.id === expectedExtensionId &&
-    sender.tab === undefined &&
-    sender.frameId === undefined &&
-    sender.documentId === undefined &&
-    sender.url === expectedServiceWorkerUrl
-  );
-}
-
-function getExpectedServiceWorkerUrl(): string {
-  const manifest = chrome.runtime.getManifest();
-  const bg = manifest.background;
-  if (bg === undefined || !("service_worker" in bg)) {
-    return "";
-  }
-  const swPath = bg.service_worker;
-  if (typeof swPath !== "string" || swPath.length === 0) {
-    return "";
-  }
-  return chrome.runtime.getURL(swPath);
-}
-
-function isOffscreenChannelEnvelope(raw: unknown): boolean {
-  return (
-    typeof raw === "object" &&
-    raw !== null &&
-    !Array.isArray(raw) &&
-    (raw as Record<string, unknown>)["channel"] === OFFSCREEN_CHANNEL_TAG
-  );
+function getExpectedServiceWorkerUrl(
+  runtime: Pick<typeof chrome.runtime, "getURL"> = chrome.runtime
+): string {
+  return runtime.getURL(EXPECTED_SERVICE_WORKER_PATH);
 }
 
 async function initOffscreenHost(): Promise<OffscreenVerifierHost> {
@@ -129,18 +100,26 @@ async function initOffscreenHost(): Promise<OffscreenVerifierHost> {
   });
 }
 
-function bootOffscreenRuntime(): void {
-  if (typeof chrome === "undefined" || chrome.runtime?.onMessage === undefined) {
-    return;
+export interface BootOffscreenRuntimeDeps {
+  readonly runtime?: Pick<typeof chrome.runtime, "id" | "getURL" | "onMessage" | "sendMessage">;
+  readonly initHost?: () => Promise<Pick<OffscreenVerifierHost, "handleMessage">>;
+}
+
+export function bootOffscreenRuntime(deps: BootOffscreenRuntimeDeps = {}): () => void {
+  const runtime =
+    deps.runtime ?? (typeof chrome !== "undefined" ? chrome.runtime : undefined);
+  if (runtime === undefined || runtime.onMessage === undefined) {
+    return () => undefined;
   }
 
-  const expectedExtensionId = chrome.runtime.id;
-  const expectedSwUrl = getExpectedServiceWorkerUrl();
-  let hostPromise: Promise<OffscreenVerifierHost> | null = null;
+  const expectedExtensionId = runtime.id;
+  const expectedSwUrl = getExpectedServiceWorkerUrl(runtime);
+  const initHostFn = deps.initHost ?? initOffscreenHost;
+  let hostPromise: Promise<Pick<OffscreenVerifierHost, "handleMessage">> | null = null;
 
-  const getHost = (): Promise<OffscreenVerifierHost> => {
+  const getHost = (): Promise<Pick<OffscreenVerifierHost, "handleMessage">> => {
     if (hostPromise === null) {
-      hostPromise = initOffscreenHost().catch((err: unknown) => {
+      hostPromise = initHostFn().catch((err: unknown) => {
         hostPromise = null;
         throw err;
       });
@@ -148,45 +127,49 @@ function bootOffscreenRuntime(): void {
     return hostPromise;
   };
 
-  // Register listener synchronously at module evaluation before any `await` (`SEC-01`).
-  chrome.runtime.onMessage.addListener(
-    (
-      message: unknown,
-      sender: chrome.runtime.MessageSender,
-      sendResponse: (response: OffscreenResponse) => void
-    ): boolean => {
-      if (
-        !isAuthorizedBackgroundSender(sender, expectedExtensionId, expectedSwUrl) ||
-        !isOffscreenChannelEnvelope(message)
-      ) {
-        return false;
-      }
-
-      void getHost()
-        .then((host) => host.handleMessage(message))
-        .then(
-          (response) => {
-            sendResponse(response);
-          },
-          () => {
-            sendResponse(
-              Object.freeze({
-                ok: false,
-                error: Object.freeze({
-                  code: "offscreen_init_failed",
-                  detail: "offscreen_init_failed",
-                }),
-              })
-            );
-          }
-        );
-
-      return true;
+  const listener = (
+    message: unknown,
+    sender: chrome.runtime.MessageSender,
+    sendResponse: (response: OffscreenResponse) => void
+  ): boolean => {
+    if (
+      !isAuthorizedBackgroundSender(sender, expectedExtensionId, expectedSwUrl) ||
+      !hasChannelTag(message, OFFSCREEN_CHANNEL_TAG)
+    ) {
+      return false;
     }
-  );
+
+    void getHost()
+      .then((host) => host.handleMessage(message))
+      .then(
+        (response) => {
+          sendResponse(response);
+        },
+        () => {
+          sendResponse(
+            Object.freeze({
+              ok: false,
+              error: Object.freeze({
+                code: "offscreen_init_failed",
+                detail: "offscreen_init_failed",
+              }),
+            })
+          );
+        }
+      );
+
+    return true;
+  };
+
+  // Register listener synchronously at module evaluation before any `await` (`SEC-01`).
+  runtime.onMessage.addListener(listener);
 
   // Warm up WASM immediately so the first configure RPC is fast.
   void getHost().catch(() => undefined);
+
+  return () => {
+    runtime.onMessage.removeListener(listener);
+  };
 }
 
 bootOffscreenRuntime();

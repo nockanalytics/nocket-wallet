@@ -3,7 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { EXTRA_INTEGRITY_TAMPER_CODES, MAX_RPC_UPSTREAMS } from "./config";
+import { DEFAULT_WALLET_SETTINGS } from "../kernel/settings";
+import {
+  buildTransportConfigFromSettings,
+  EXTRA_INTEGRITY_TAMPER_CODES,
+  MAX_RPC_UPSTREAMS,
+} from "./config";
 import { MAINNET_DECOY_POOL } from "./decoy-pool";
 import { QUORUM_RESULT_CODE_MAP } from "./molds";
 import {
@@ -13,6 +18,7 @@ import {
   MAX_TOTAL_QUORUM_NOTES,
   MAX_WATCHLIST_ENTRIES,
 } from "./protocol";
+import { EXPECTED_SERVICE_WORKER_PATH } from "./sender-auth";
 
 /**
  * Sole root of trust for vendored `public/nocket/` (`nockanalytics/nocket@3cad86c`, `SEC-11`).
@@ -89,9 +95,20 @@ describe("vendored public/nocket bundle integrity and MAINNET_DECOY_POOL verific
     }
   });
 
-  it("validates all 32 MAINNET_DECOY_POOL entries against real vendored nocket-wasm", async () => {
+  it("validates all 32 MAINNET_DECOY_POOL entries against real vendored nocket-wasm and excludes heavy mining pool address", async () => {
     expect(MAINNET_DECOY_POOL.length).toBe(32);
     expect(new Set(MAINNET_DECOY_POOL).size).toBe(32);
+    expect(
+      MAINNET_DECOY_POOL.includes("8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn")
+    ).toBe(false);
+
+    // Default wallet settings must build cleanly for mainnet 1/1 browser gRPC-Web
+    const built = buildTransportConfigFromSettings(DEFAULT_WALLET_SETTINGS);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.config.requiredK).toBe(1);
+      expect(built.config.rpcOrigins).toEqual(["https://grpc.nockanalytics.com"]);
+    }
 
     const wasmJsUrl = pathToFileURL(path.join(BUNDLE_DIR, "nocket_wasm.js")).href;
     const wasmBytes = fs.readFileSync(path.join(BUNDLE_DIR, "nocket_wasm_bg.wasm"));
@@ -170,5 +187,30 @@ describe("vendored public/nocket bundle integrity and MAINNET_DECOY_POOL verific
       expect(knownRealCodes.has(code)).toBe(true);
     }
     expect(EXTRA_INTEGRITY_TAMPER_CODES.has("divergence")).toBe(false);
+  });
+
+  it("verifies built dist/manifest.json parity against EXPECTED_SERVICE_WORKER_PATH and strict MV3 CSP (TC-06, SEC-07)", () => {
+    const builtManifestPath = path.resolve(process.cwd(), "dist/manifest.json");
+    expect(
+      fs.existsSync(builtManifestPath),
+      "dist/manifest.json missing — run `pnpm run build` before bundle parity tests"
+    ).toBe(true);
+
+    const builtManifest = JSON.parse(fs.readFileSync(builtManifestPath, "utf-8")) as {
+      readonly manifest_version: number;
+      readonly host_permissions?: readonly string[];
+      readonly externally_connectable?: unknown;
+      readonly web_accessible_resources?: unknown;
+      readonly content_security_policy?: { readonly extension_pages?: string };
+      readonly background?: { readonly service_worker?: string };
+    };
+    expect(builtManifest.manifest_version).toBe(3);
+    expect(builtManifest.background?.service_worker).toBe(EXPECTED_SERVICE_WORKER_PATH);
+    expect(builtManifest.host_permissions).toEqual([]);
+    expect(builtManifest.externally_connectable).toBeUndefined();
+    expect(builtManifest.web_accessible_resources).toBeUndefined();
+    expect(builtManifest.content_security_policy?.extension_pages).toBe(
+      "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'"
+    );
   });
 });

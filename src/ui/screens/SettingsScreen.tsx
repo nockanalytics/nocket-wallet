@@ -293,7 +293,9 @@ export function SettingsScreen({ state, dispatch }: SettingsScreenProps) {
               className="w-full rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs text-neutral-100"
             >
               <option value="mainnet">Mainnet</option>
-              <option value="testnet">Testnet</option>
+              <option value="testnet" disabled>
+                Testnet (coming soon)
+              </option>
             </select>
           </label>
         </div>

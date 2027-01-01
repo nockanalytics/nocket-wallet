@@ -199,7 +199,10 @@ export function derivePrivacyStripModel(
       ? `Bootstrap anchor #${syncSnapshot.checkpointHeight.toString()} · Mirror-pinned`
       : "Bootstrap anchor pending";
 
-  const rpcHealthLabel = `${enabledCount} RPC${enabledCount === 1 ? "" : "s"} · ${settings.requiredK}/${enabledCount} quorum`;
+  const rpcHealthLabel =
+    settings.requiredK === 1
+      ? `1/${enabledCount} · single RPC (no quorum)`
+      : `${enabledCount} RPC${enabledCount === 1 ? "" : "s"} · ${settings.requiredK}/${enabledCount} quorum`;
 
   let rpcTone: StatusTone = "neutral";
   if (
@@ -209,6 +212,8 @@ export function derivePrivacyStripModel(
     lastQuorumError !== null
   ) {
     rpcTone = "red";
+  } else if (settings.requiredK === 1) {
+    rpcTone = "amber";
   } else if (syncSnapshot.state === "verified") {
     rpcTone = "green";
   } else if (syncSnapshot.state === "syncing") {

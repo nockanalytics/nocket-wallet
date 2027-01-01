@@ -23,12 +23,15 @@ import {
   buildTransportConfigFromSettings,
   computeBatchFetchTimeoutMs,
   DEFAULT_CONTROL_RPC_TIMEOUT_MS,
+  isDefinitiveZeroAcceptBroadcast,
+  PRE_DISPATCH_BROADCAST_REJECTION_CODES,
   SW_RPC_TIMEOUT_OVERHEAD_MS,
   type BuiltTransportConfig,
   type LockKind,
 } from "../transport/config";
 import { createIdleSyncSnapshot } from "../transport/molds";
 import {
+  BroadcastIndeterminateError,
   decodeStrictBase64,
   encodeStrictBase64,
   MAX_CHECKPOINT_BYTES,
@@ -41,11 +44,17 @@ import {
   moldTxAcceptedResponse,
   OFFSCREEN_CHANNEL_TAG,
   ProtocolMoldError,
+  RpcTimeoutError,
+  serializeLockKinds,
   SESSION_SALT_BYTES,
+  withRpcTimeout,
   type OffscreenRequest,
   type SerializedTransportConfig,
 } from "../transport/protocol";
+import { isAuthorizedOffscreenSender } from "../transport/sender-auth";
 import { OffscreenDocumentManager } from "./offscreen-manager";
+
+export { isAuthorizedOffscreenSender };
 
 export const SESSION_SALT_STORAGE_KEY = "nocket_wallet_decoy_session_salt_v1";
 
@@ -87,26 +96,6 @@ export interface CreateOffscreenTransportOptions {
   readonly controlRpcTimeoutMs?: number;
 }
 
-/**
- * Pure Offscreen Document sender authentication gate (`SEC-01`).
- * Rejects any extension tab (`sender.tab !== undefined`), popup/sidepanel, content script,
- * or foreign extension (`sender.id !== expectedExtensionId`).
- */
-export function isAuthorizedOffscreenSender(
-  sender: chrome.runtime.MessageSender,
-  expectedExtensionId: string,
-  expectedOffscreenUrl: string
-): boolean {
-  if (expectedExtensionId.length === 0 || expectedOffscreenUrl.length === 0) {
-    return false;
-  }
-  return (
-    sender.id === expectedExtensionId &&
-    sender.tab === undefined &&
-    sender.url === expectedOffscreenUrl
-  );
-}
-
 function createDefaultRuntimeBridge(): ChromeRuntimeBridgeLike {
   return {
     extensionId: chrome.runtime.id,
@@ -139,31 +128,6 @@ function createDefaultSessionStorage(): SessionSaltStorageLike {
             })
         : undefined,
   };
-}
-
-class RpcTimeoutError extends Error {
-  constructor() {
-    super("offscreen_rpc_timeout");
-    this.name = "RpcTimeoutError";
-  }
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = globalThis.setTimeout(() => {
-      reject(new RpcTimeoutError());
-    }, timeoutMs);
-    promise.then(
-      (val) => {
-        globalThis.clearTimeout(timer);
-        resolve(val);
-      },
-      (err: unknown) => {
-        globalThis.clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
 }
 
 export function createOffscreenPrivateChainTransport(
@@ -316,7 +280,11 @@ export function createOffscreenPrivateChainTransport(
       type: "configure",
       config,
     });
-    const raw = await withTimeout(runtimeBridge.sendMessage(req), controlRpcTimeoutMs);
+    const raw = await withRpcTimeout(
+      runtimeBridge.sendMessage(req),
+      controlRpcTimeoutMs,
+      "offscreen_rpc_timeout"
+    );
     const molded = moldSnapshotResponse(raw);
     if (!molded.ok) {
       throw new ProtocolMoldError(molded.error.code, molded.error.detail);
@@ -377,9 +345,7 @@ export function createOffscreenPrivateChainTransport(
 
       const nextLockKinds: readonly (readonly [string, LockKind])[] =
         cfgOptions.lockKinds !== undefined
-          ? Object.freeze(
-              [...cfgOptions.lockKinds.entries()].map(([k, v]) => Object.freeze([k, v] as const))
-            )
+          ? serializeLockKinds(cfgOptions.lockKinds)
           : configuredLockKinds;
       const nextWatchlist: readonly string[] =
         cfgOptions.watchlist !== undefined
@@ -426,11 +392,15 @@ export function createOffscreenPrivateChainTransport(
     overrideConfig?: (saltB64: string) => SerializedTransportConfig
   ): Promise<{ readonly ok: true } & T> {
     const saltB64 = await ensureReadyAndConfigured(overrideConfig);
-    let molded = mold(await withTimeout(runtimeBridge.sendMessage(req), timeoutMs));
+    let molded = mold(
+      await withRpcTimeout(runtimeBridge.sendMessage(req), timeoutMs, "offscreen_rpc_timeout")
+    );
     if (!molded.ok && molded.error.code === "not_configured") {
       const cfg = overrideConfig ? overrideConfig(saltB64) : buildActiveSerializedConfig(saltB64);
       await sendConfigureToOffscreen(cfg);
-      molded = mold(await withTimeout(runtimeBridge.sendMessage(req), timeoutMs));
+      molded = mold(
+        await withRpcTimeout(runtimeBridge.sendMessage(req), timeoutMs, "offscreen_rpc_timeout")
+      );
     }
     if (!molded.ok) {
       throw new ProtocolMoldError(molded.error.code, molded.error.detail);
@@ -493,9 +463,7 @@ export function createOffscreenPrivateChainTransport(
       if (settings === null) {
         throw new ProtocolMoldError("transport_not_configured", "transport_not_configured");
       }
-      const entries = Object.freeze(
-        [...lockKinds.entries()].map(([k, v]) => Object.freeze([k, v] as const))
-      );
+      const entries = serializeLockKinds(lockKinds);
       const req: OffscreenRequest = Object.freeze({
         channel: OFFSCREEN_CHANNEL_TAG,
         type: "set_lock_kinds",
@@ -585,28 +553,70 @@ export function createOffscreenPrivateChainTransport(
       rawTxProtoB64: encodeStrictBase64(rawTxProtoBytes),
     });
 
+    const enforceBroadcastSafety = (result: BroadcastResult): BroadcastResult => {
+      if (result.acceptedCount > 0 || isDefinitiveZeroAcceptBroadcast(result)) {
+        return result;
+      }
+      throw new BroadcastIndeterminateError(
+        "indeterminate_upstream",
+        "Zero upstreams accepted with non-definitive upstream failure"
+      );
+    };
+
     try {
-      const raw1 = await withTimeout(runtimeBridge.sendMessage(req), controlRpcTimeoutMs);
+      const raw1 = await withRpcTimeout(
+        runtimeBridge.sendMessage(req),
+        controlRpcTimeoutMs,
+        "offscreen_rpc_timeout"
+      );
       const molded1 = moldBroadcastResponse(raw1);
       if (molded1.ok) {
-        return molded1.result;
+        return enforceBroadcastSafety(molded1.result);
       }
       // ONLY retry once if offscreen explicitly returned `not_configured` (proving zero network dispatch).
       if (molded1.error.code === "not_configured") {
         await sendConfigureToOffscreen(buildActiveSerializedConfig(saltB64));
-        const raw2 = await withTimeout(runtimeBridge.sendMessage(req), controlRpcTimeoutMs);
+        const raw2 = await withRpcTimeout(
+          runtimeBridge.sendMessage(req),
+          controlRpcTimeoutMs,
+          "offscreen_rpc_timeout"
+        );
         const molded2 = moldBroadcastResponse(raw2);
         if (molded2.ok) {
-          return molded2.result;
+          return enforceBroadcastSafety(molded2.result);
         }
-        return failAll(molded2.error.code);
+        if (PRE_DISPATCH_BROADCAST_REJECTION_CODES.has(molded2.error.code)) {
+          return failAll(molded2.error.code);
+        }
+        throw new BroadcastIndeterminateError(
+          "indeterminate_upstream",
+          "Offscreen broadcast failed after dispatch"
+        );
       }
-      return failAll(molded1.error.code);
+      if (PRE_DISPATCH_BROADCAST_REJECTION_CODES.has(molded1.error.code)) {
+        return failAll(molded1.error.code);
+      }
+      throw new BroadcastIndeterminateError(
+        "indeterminate_upstream",
+        "Offscreen broadcast failed with non-pre-dispatch error"
+      );
     } catch (err) {
-      if (err instanceof RpcTimeoutError) {
-        return failAll("indeterminate_timeout");
+      if (err instanceof BroadcastIndeterminateError) {
+        throw err;
       }
-      return failAll("indeterminate_disconnect");
+      if (err instanceof RpcTimeoutError) {
+        throw new BroadcastIndeterminateError("indeterminate_timeout", "Offscreen broadcast timed out");
+      }
+      if (err instanceof ProtocolMoldError) {
+        throw new BroadcastIndeterminateError(
+          "indeterminate_malformed_response",
+          "Offscreen broadcast response failed wire mold"
+        );
+      }
+      throw new BroadcastIndeterminateError(
+        "indeterminate_disconnect",
+        "Offscreen broadcast IPC disconnected"
+      );
     }
   }
 

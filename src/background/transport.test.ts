@@ -3,6 +3,7 @@ import { DEFAULT_WALLET_SETTINGS, type WalletSettings } from "../kernel/settings
 import { isAuthorizedBackgroundSender } from "../offscreen/main";
 import { MAINNET_DECOY_POOL } from "../transport/decoy-pool";
 import {
+  BroadcastIndeterminateError,
   encodeStrictBase64,
   OFFSCREEN_CHANNEL_TAG,
   serializeQuorumNotesResult,
@@ -307,7 +308,7 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
     expect(sub).toHaveBeenCalledTimes(1);
     expect(transport.getSyncSnapshot().state).toBe("tamper_detected");
 
-    // Zero-retry broadcast on timeout -> indeterminate_timeout, sent ONCE!
+    // Zero-retry broadcast on timeout -> THROWS BroadcastIndeterminateError("indeterminate_timeout"), sent ONCE!
     let bcastSends = 0;
     sendHandler = async (req) => {
       if (req.type === "broadcast_tx") {
@@ -318,12 +319,13 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
       }
       return { ok: true, snapshot: verifiedSnapshot };
     };
-    const bTimeout = await transport.broadcastTransaction(new Uint8Array([1, 2, 3]));
+    await expect(transport.broadcastTransaction(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      name: "BroadcastIndeterminateError",
+      reason: "indeterminate_timeout",
+    });
     expect(bcastSends).toBe(1);
-    expect(bTimeout.acceptedCount).toBe(0);
-    expect(bTimeout.perUpstream[0]?.error).toBe("indeterminate_timeout");
 
-    // Zero-retry broadcast on disconnect -> indeterminate_disconnect, sent ONCE!
+    // Zero-retry broadcast on disconnect -> THROWS BroadcastIndeterminateError("indeterminate_disconnect"), sent ONCE!
     bcastSends = 0;
     sendHandler = async (req) => {
       if (req.type === "broadcast_tx") {
@@ -332,9 +334,56 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
       }
       return { ok: true, snapshot: verifiedSnapshot };
     };
-    const bDisc = await transport.broadcastTransaction(new Uint8Array([1, 2, 3]));
+    await expect(transport.broadcastTransaction(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      name: "BroadcastIndeterminateError",
+      reason: "indeterminate_disconnect",
+    });
     expect(bcastSends).toBe(1);
-    expect(bDisc.perUpstream[0]?.error).toBe("indeterminate_disconnect");
+
+    // Post-dispatch acceptedCount=0 with non-definitive upstream error -> THROWS BroadcastIndeterminateError("indeterminate_upstream")!
+    bcastSends = 0;
+    sendHandler = async (req) => {
+      if (req.type === "broadcast_tx") {
+        bcastSends += 1;
+        return {
+          ok: true,
+          result: {
+            acceptedCount: 0,
+            requiredK: 1,
+            perUpstream: [
+              { origin: "https://grpc.nockanalytics.com", ok: false, error: "operator_error:internal_error" },
+            ],
+          },
+        };
+      }
+      return { ok: true, snapshot: verifiedSnapshot };
+    };
+    await expect(transport.broadcastTransaction(new Uint8Array([1, 2, 3]))).rejects.toMatchObject({
+      name: "BroadcastIndeterminateError",
+      reason: "indeterminate_upstream",
+    });
+    expect(bcastSends).toBe(1);
+
+    // Post-dispatch acceptedCount=0 with 100% allowlisted definitive rejection returns BroadcastResult safely
+    sendHandler = async (req) => {
+      if (req.type === "broadcast_tx") {
+        return {
+          ok: true,
+          result: {
+            acceptedCount: 0,
+            requiredK: 1,
+            perUpstream: [
+              { origin: "https://grpc.nockanalytics.com", ok: false, error: "operator_error:poke_failed" },
+            ],
+          },
+        };
+      }
+      return { ok: true, snapshot: verifiedSnapshot };
+    };
+    const bDefinitive = await transport.broadcastTransaction(new Uint8Array([1, 2, 3]));
+    expect(bDefinitive.acceptedCount).toBe(0);
+    expect(bDefinitive.perUpstream[0]?.error).toBe("operator_error:poke_failed");
+    expect(new BroadcastIndeterminateError("indeterminate_timeout")).toBeInstanceOf(Error);
 
     // Explicit pre-dispatch `not_configured` IS safe to auto-reconfigure once and send broadcast
     let bcastStep = 0;

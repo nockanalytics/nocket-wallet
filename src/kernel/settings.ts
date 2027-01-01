@@ -76,10 +76,10 @@ export const DEFAULT_WALLET_SETTINGS: WalletSettings = Object.freeze({
     Object.freeze({
       origin: "https://rpc.nockchain.net",
       label: "Nockchain Public",
-      enabled: true,
+      enabled: false,
     }),
   ]),
-  requiredK: 2,
+  requiredK: 1,
   mirrorOrigin: "https://snapshots.nockanalytics.com",
   decoyCount: 4,
   coinbaseTimelockBlocks: 100n,

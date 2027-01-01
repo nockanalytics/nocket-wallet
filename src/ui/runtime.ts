@@ -11,12 +11,14 @@ import {
   computeNetworkProvenance,
   validateSettings,
 } from "../kernel/settings";
-import type { PrivateChainTransport, SyncSnapshot } from "../kernel/transport";
+import type { PrivateChainTransport } from "../kernel/transport";
 import {
   computeAccountBalances,
   extractVerifiedTipHeight,
   reduceUtxo,
 } from "../kernel/utxo";
+import type { LockKind } from "../transport/config";
+import { createIdleSyncSnapshot } from "../transport/molds";
 import { estimateSend } from "../tx/builder";
 import { getAvailableMatureNotes } from "../tx/selection";
 import { VaultError } from "../vault/errors";
@@ -24,6 +26,10 @@ import { executeSend } from "../vault/send";
 import { ChromeLocalVaultStorage, VAULT_STORAGE_KEY, type VaultStorage } from "../vault/storage";
 import { WalletVault, type DerivedAccount, type TimerDriver } from "../vault/vault";
 import { ensureIrisWasm, parseCanonicalDigest, type IrisWasmApi } from "../vault/wasm";
+import {
+  createBackgroundChainTransport,
+  isConfigurableTransport,
+} from "./background-transport";
 import {
   ChromeLocalSettingsStorage,
   ChromeLocalUtxoStateStore,
@@ -53,44 +59,38 @@ const ACTIVITY_TOUCH_THROTTLE_MS = 10_000;
 const DELETED_SENTINEL = "__deleted__";
 const MAX_SELF_WRITE_QUEUE = 16;
 
-export function createIdleSyncSnapshot(): SyncSnapshot {
-  return Object.freeze({
-    state: "idle",
-    tipHeight: null,
-    tipBlockId: null,
-    checkpointHeight: null,
-    checkpointId: null,
-    filterTipHeight: null,
-    watchBalancesByFirstName: new Map(),
-    error: null,
-  });
+export { createIdleSyncSnapshot };
+
+export interface AccountWatchState {
+  readonly firstNames: readonly string[];
+  readonly lockKinds: ReadonlyMap<string, LockKind>;
 }
 
 /**
- * Fail-closed placeholder transport used strictly until the live local-verifier transport
- * is wired in by the offscreen verifier lane.
+ * Single-owner account watchlist + `LockKind` builder (`TC-01`, `SEC-04`).
+ * Fails closed on any intra-account or cross-account `simpleFirstName`/`coinbaseFirstName` collision.
  */
-export function createUninitializedTransport(): PrivateChainTransport {
-  const snapshot = createIdleSyncSnapshot();
-  return {
-    getSyncSnapshot: () => snapshot,
-    subscribeSync: () => () => {},
-    setWatchlist: async () => {},
-    fetchQuorumNotesByFirstName: async () => ({
-      ok: false,
-      code: "network_error",
-      detail: "Local verifier transport is not attached yet",
-    }),
-    broadcastTransaction: async () => {
-      throw new Error("Local verifier transport is not attached yet");
-    },
-    checkTransactionAccepted: async () => ({
-      ok: false,
-      code: "network_error",
-      detail: "Local verifier transport is not attached yet",
-    }),
-    resetLocalState: async () => {},
+export function buildAccountWatchState(accounts: readonly DerivedAccount[]): AccountWatchState {
+  const firstNames: string[] = [];
+  const lockKinds = new Map<string, LockKind>();
+  const addEntry = (fn: string, kind: LockKind): void => {
+    const existing = lockKinds.get(fn);
+    if (existing !== undefined && existing !== kind) {
+      throw new VaultError("invalid_account", "Conflicting lock kinds for derived firstName");
+    }
+    if (existing === undefined) {
+      lockKinds.set(fn, kind);
+      firstNames.push(fn);
+    }
   };
+  for (const acc of accounts) {
+    addEntry(acc.simpleFirstName, "simple");
+    addEntry(acc.coinbaseFirstName, "coinbase");
+  }
+  return Object.freeze({
+    firstNames: Object.freeze(firstNames),
+    lockKinds,
+  });
 }
 
 export interface WalletRuntimeOptions {
@@ -119,22 +119,6 @@ const DEFAULT_TIMER: TimerDriver = {
   setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
-
-function allWatchedFirstNames(accounts: readonly DerivedAccount[]): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const acc of accounts) {
-    if (!seen.has(acc.simpleFirstName)) {
-      seen.add(acc.simpleFirstName);
-      out.push(acc.simpleFirstName);
-    }
-    if (!seen.has(acc.coinbaseFirstName)) {
-      seen.add(acc.coinbaseFirstName);
-      out.push(acc.coinbaseFirstName);
-    }
-  }
-  return out;
-}
 
 // Per-key in-process FIFO fallback lock used when `navigator.locks` is unavailable.
 const fallbackLockTails = new Map<string, Promise<void>>();
@@ -358,17 +342,34 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
     timer: vaultTimer,
   });
 
+  const applyWatchStateToTransport = async (accounts: readonly DerivedAccount[]): Promise<void> => {
+    const watch = buildAccountWatchState(accounts);
+    if (isConfigurableTransport(options.transport)) {
+      await options.transport.setWatchState(watch.firstNames, watch.lockKinds);
+    } else {
+      await options.transport.setWatchlist(watch.firstNames);
+    }
+  };
+
+  const clearWatchStateOnTransport = (): void => {
+    if (isConfigurableTransport(options.transport)) {
+      void options.transport.setWatchState([], new Map()).catch(() => undefined);
+    }
+  };
+
   const syncLockState = (): void => {
     if (disposed) {
       return;
     }
     if (state.phase === "ready" && !vault.isUnlocked()) {
+      clearWatchStateOnTransport();
       dispatch({ type: "vault_locked" });
     }
   };
 
   const handleVaultLockedIfNeeded = (err: unknown): boolean => {
     if (err instanceof VaultError && err.code === "vault_locked") {
+      clearWatchStateOnTransport();
       dispatch({ type: "vault_locked" });
       return true;
     }
@@ -387,6 +388,14 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
             const effectiveSettings = loadedSettings ?? DEFAULT_WALLET_SETTINGS;
             vault.applySettings(effectiveSettings);
             const hasVault = await vault.hasVault();
+            if (isConfigurableTransport(options.transport)) {
+              try {
+                // Omit `watch` so a locked Popup boot never clobbers an unlocked Sidepanel (`SEC-04`).
+                await options.transport.configureTransport(effectiveSettings);
+              } catch {
+                // `configureTransport` already updated `getSyncSnapshot()` to a sanitized error snapshot (`TC-04`).
+              }
+            }
             const syncSnapshot = options.transport.getSyncSnapshot();
             if (!disposed) {
               dispatch({
@@ -436,6 +445,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
       case "reset_corrupt_utxo": {
         void (async () => {
           try {
+            clearWatchStateOnTransport();
             await trackedUtxoStore.clearAll();
             await options.transport.resetLocalState();
             if (!disposed) {
@@ -497,9 +507,10 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               vault.lock();
               return;
             }
-            await options.transport.setWatchlist(allWatchedFirstNames(accounts));
+            await applyWatchStateToTransport(accounts);
             if (disposed || state.sessionEpoch !== card.sessionEpoch) {
               vault.lock();
+              clearWatchStateOnTransport();
               return;
             }
             dispatch({
@@ -558,9 +569,10 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               vault.lock();
               return;
             }
-            await options.transport.setWatchlist(allWatchedFirstNames(accounts));
+            await applyWatchStateToTransport(accounts);
             if (disposed || state.sessionEpoch !== card.sessionEpoch) {
               vault.lock();
+              clearWatchStateOnTransport();
               return;
             }
             dispatch({
@@ -598,6 +610,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
 
       case "lock_vault": {
         vault.lock();
+        clearWatchStateOnTransport();
         return;
       }
 
@@ -633,7 +646,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
             const added = await vault.addAccount(card.label);
             const accounts = vault.getAccounts();
             const utxoState = await trackedUtxoStore.getState(added.pkh);
-            await options.transport.setWatchlist(allWatchedFirstNames(accounts));
+            await applyWatchStateToTransport(accounts);
             if (!disposed) {
               dispatch({
                 type: "account_added",
@@ -893,6 +906,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
 
             if (!disposed) {
               if (!result.ok && result.code === "vault_error" && !vault.isUnlocked()) {
+                clearWatchStateOnTransport();
                 dispatch({ type: "vault_locked" });
                 return;
               }
@@ -977,6 +991,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               await vault.withAccountLock(card.activeAccountPkh, async () => {
                 // Verify unlocked BEFORE mutating persisted settings.
                 if (!vault.isUnlocked()) {
+                  clearWatchStateOnTransport();
                   if (!disposed) {
                     dispatch({ type: "vault_locked" });
                   }
@@ -985,7 +1000,12 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
                 vault.applySettings(validated.settings);
                 const accounts = vault.getAccounts();
                 await trackedSettingsStorage.setSettings(validated.settings);
-                await options.transport.setWatchlist(allWatchedFirstNames(accounts));
+                const watch = buildAccountWatchState(accounts);
+                if (isConfigurableTransport(options.transport)) {
+                  await options.transport.configureTransport(validated.settings, watch);
+                } else {
+                  await options.transport.setWatchlist(watch.firstNames);
+                }
                 const nextProvenance = computeNetworkProvenance(validated.settings);
                 const currentUtxo = await trackedUtxoStore.getState(card.activeAccountPkh);
                 let nextUtxo = currentUtxo;
@@ -1166,11 +1186,17 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               }
               if (state.phase === "ready") {
                 if (!vault.isUnlocked()) {
+                  clearWatchStateOnTransport();
                   dispatch({ type: "vault_locked" });
                   return;
                 }
                 const accounts = vault.getAccounts();
-                await options.transport.setWatchlist(allWatchedFirstNames(accounts));
+                const watch = buildAccountWatchState(accounts);
+                if (isConfigurableTransport(options.transport)) {
+                  await options.transport.configureTransport(nextSettings, watch);
+                } else {
+                  await options.transport.setWatchlist(watch.firstNames);
+                }
                 const active = selectActiveAccount(state);
                 const utxoState = await trackedUtxoStore.getState(active.pkh);
                 if (!disposed) {
@@ -1182,7 +1208,16 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
                   });
                 }
               } else {
-                dispatch({ type: "external_settings_reloaded", settings: nextSettings });
+                if (isConfigurableTransport(options.transport)) {
+                  try {
+                    await options.transport.configureTransport(nextSettings);
+                  } catch {
+                    // Error snapshot already emitted by configureTransport.
+                  }
+                }
+                if (!disposed) {
+                  dispatch({ type: "external_settings_reloaded", settings: nextSettings });
+                }
               }
             } catch (err) {
               if (disposed || handleVaultLockedIfNeeded(err)) {
@@ -1257,6 +1292,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
       return bootPromise;
     },
     dispose: () => {
+      const wasUnlocked = vault.isUnlocked();
       disposed = true;
       clearOnboardingTimer();
       unsubscribeTransport();
@@ -1265,15 +1301,22 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
       }
       listeners.clear();
       vault.lock();
+      if (wasUnlocked) {
+        clearWatchStateOnTransport();
+      }
+      if (isConfigurableTransport(options.transport)) {
+        options.transport.dispose();
+      }
     },
   };
 }
 
 /**
- * Create the Chrome MV3 extension runtime backed strictly by `chrome.storage.local`.
+ * Create the Chrome MV3 extension runtime backed strictly by `chrome.storage.local`
+ * and the authenticated Background Service Worker transport bridge.
  */
 export async function createExtensionRuntime(
-  transport: PrivateChainTransport = createUninitializedTransport()
+  transport: PrivateChainTransport = createBackgroundChainTransport()
 ): Promise<WalletRuntime> {
   const wasmApi = await ensureIrisWasm();
   const runtime = createWalletRuntime({
