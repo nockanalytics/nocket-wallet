@@ -109,7 +109,8 @@ function makeReconciledState(
   watchedFirstNames: readonly string[],
   height: bigint,
   blockId: string,
-  notes: readonly SpendableNote[]
+  notes: readonly SpendableNote[],
+  provenance = PROVENANCE
 ): AccountUtxoState {
   const notesByFirst = new Map<string, SpendableNote[]>();
   for (const n of notes) {
@@ -117,11 +118,11 @@ function makeReconciledState(
     list.push(n);
     notesByFirst.set(n.nameFirst, list);
   }
-  const init = createEmptyAccountUtxoState(accountPkh, PROVENANCE);
+  const init = createEmptyAccountUtxoState(accountPkh, provenance);
   const res = reduceUtxo(init, {
     type: "reconcile",
     quorum: { ok: true, height, blockId, notesByFirstName: notesByFirst },
-    expectedProvenance: PROVENANCE,
+    expectedProvenance: provenance,
     watchedFirstNames,
     nowMs: 1_000,
   });
@@ -676,11 +677,24 @@ describe("end-to-end atomic send orchestrator (T4)", () => {
       },
     ];
 
+    const twoOfTwoSettings = {
+      ...DEFAULT_WALLET_SETTINGS,
+      rpcEndpoints: DEFAULT_WALLET_SETTINGS.rpcEndpoints.map((ep) => ({ ...ep, enabled: true })),
+      requiredK: 2,
+    };
+
     for (const tc of badBroadcasts) {
       const store = new LoggedUtxoStore();
       store.seed(
         pkh,
-        makeReconciledState(pkh, [simpleFirstName, coinbaseFirstName], 60_000n, "blk-60000", [note])
+        makeReconciledState(
+          pkh,
+          [simpleFirstName, coinbaseFirstName],
+          60_000n,
+          "blk-60000",
+          [note],
+          computeNetworkProvenance(twoOfTwoSettings)
+        )
       );
       const transport = makeMockTransport({
         snapshot: makeVerifiedSnapshot(60_000n, "blk-60000", simpleFirstName, 2_000_000n, coinbaseFirstName, 0n),
@@ -693,7 +707,7 @@ describe("end-to-end atomic send orchestrator (T4)", () => {
         wasmApi,
         transport,
         utxoStore: store,
-        settings: DEFAULT_WALLET_SETTINGS,
+        settings: twoOfTwoSettings,
         accountIndex: 0,
         recipientPkh,
         amountNicks: 100_000n,

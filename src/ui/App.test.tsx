@@ -527,7 +527,16 @@ describe("WalletApp RTL + real WASM integration tests (jsdom)", () => {
     expect(stripText).toContain("Decoys: 8");
     expect(stripText).toContain("PoW verified tip #123456");
     expect(stripText).toContain("Bootstrap anchor #100000 · Mirror-pinned");
-    expect(stripText).toContain("2 RPCs · 2/2 quorum");
+    expect(stripText).toContain("1/1 · single RPC (no quorum)");
+
+    // Settings screen disables unsupported "testnet" option (`SEC-08`)
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-screen")).toBeDefined();
+    });
+    const networkSelect = screen.getByTestId("settings-network-select") as HTMLSelectElement;
+    const testnetOpt = Array.from(networkSelect.options).find((o) => o.value === "testnet");
+    expect(testnetOpt?.disabled).toBe(true);
 
     runtime.dispose();
   });

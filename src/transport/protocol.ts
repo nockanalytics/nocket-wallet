@@ -56,6 +56,56 @@ export class ProtocolMoldError extends Error {
   }
 }
 
+export class RpcTimeoutError extends Error {
+  constructor(message = "rpc_timeout") {
+    super(message);
+    this.name = "RpcTimeoutError";
+  }
+}
+
+export function withRpcTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage = "rpc_timeout"
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new RpcTimeoutError(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        globalThis.clearTimeout(timer);
+        resolve(val);
+      },
+      (err: unknown) => {
+        globalThis.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export type BroadcastIndeterminateReason =
+  | "indeterminate_timeout"
+  | "indeterminate_disconnect"
+  | "indeterminate_upstream"
+  | "indeterminate_malformed_response";
+
+/**
+ * Dedicated typed error thrown when a transaction broadcast may have reached one or more
+ * upstreams and its delivery outcome is uncertain (`TC-03`, `SEC-01`, `SEC-02`).
+ * Causes `executeSend()` to keep reserved UTXOs `in_flight` (`broadcast_uncertain`).
+ */
+export class BroadcastIndeterminateError extends Error {
+  readonly reason: BroadcastIndeterminateReason;
+
+  constructor(reason: BroadcastIndeterminateReason, message: string = reason) {
+    super(message);
+    this.name = "BroadcastIndeterminateError";
+    this.reason = reason;
+  }
+}
+
 export interface SerializedTransportConfig {
   readonly networkId: "mainnet";
   readonly mirrorOrigin: string;
@@ -213,7 +263,7 @@ const VALID_TX_ACCEPTED_ERROR_CODES = new Set<string>([
   "network_error",
 ]);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -221,7 +271,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function assertExactOwnKeys(
+export function hasChannelTag(raw: unknown, channelTag: string): boolean {
+  return isPlainObject(raw) && raw["channel"] === channelTag;
+}
+
+export function serializeLockKinds(
+  lockKinds: ReadonlyMap<string, LockKind>
+): readonly (readonly [string, LockKind])[] {
+  return Object.freeze(
+    [...lockKinds.entries()].map(([fn, kind]) => Object.freeze([fn, kind] as const))
+  );
+}
+
+export function assertExactOwnKeys(
   raw: unknown,
   expectedKeys: readonly string[],
   label: string
@@ -241,14 +303,14 @@ function assertExactOwnKeys(
   return raw;
 }
 
-function parseBoundedString(raw: unknown, minLen: number, maxLen: number, label: string): string {
+export function parseBoundedString(raw: unknown, minLen: number, maxLen: number, label: string): string {
   if (typeof raw !== "string" || raw.length < minLen || raw.length > maxLen) {
     throw new ProtocolMoldError("invalid_protocol_message", `${label} string out of bounds`);
   }
   return raw;
 }
 
-function parseUntrimmedBoundedDigestString(raw: unknown, label: string): string {
+export function parseUntrimmedBoundedDigestString(raw: unknown, label: string): string {
   const s = parseBoundedString(raw, 1, MAX_BASE58_DIGEST_LEN, label);
   if (s.trim() !== s) {
     throw new ProtocolMoldError("invalid_protocol_message", `${label} must not contain whitespace`);
@@ -329,7 +391,7 @@ export function parseCanonicalBigInt(raw: unknown, maxValue: bigint, label: stri
   return parsed;
 }
 
-function parseLockKindEntries(raw: unknown, label: string): readonly (readonly [string, LockKind])[] {
+export function parseLockKindEntries(raw: unknown, label: string): readonly (readonly [string, LockKind])[] {
   if (!Array.isArray(raw) || raw.length > MAX_WATCHLIST_ENTRIES) {
     throw new ProtocolMoldError("invalid_protocol_message", `${label} array out of bounds`);
   }
@@ -354,7 +416,7 @@ function parseLockKindEntries(raw: unknown, label: string): readonly (readonly [
   return Object.freeze(out);
 }
 
-function parseUniqueStringList(
+export function parseUniqueStringList(
   raw: unknown,
   minLen: number,
   maxLen: number,
@@ -899,7 +961,7 @@ export function moldOffscreenRequest(raw: unknown): OffscreenRequest {
   }
 }
 
-function moldErrorResponse(raw: Record<string, unknown>): {
+export function moldErrorResponse(raw: Record<string, unknown>): {
   readonly ok: false;
   readonly error: OffscreenErrorPayload;
 } {

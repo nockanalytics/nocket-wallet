@@ -54,7 +54,7 @@ describe("settings & provenance kernel (T2)", () => {
 
     const provenance = computeNetworkProvenance(DEFAULT_WALLET_SETTINGS);
     expect(provenance).toBe(
-      "v1|net=mainnet|mirror=https://snapshots.nockanalytics.com|k=2|cb=100|rpcs=https://grpc.nockanalytics.com,https://rpc.nockchain.net"
+      "v1|net=mainnet|mirror=https://snapshots.nockanalytics.com|k=1|cb=100|rpcs=https://grpc.nockanalytics.com"
     );
 
     // Reordering RPC endpoints yields byte-identical provenance
@@ -90,9 +90,23 @@ describe("settings & provenance kernel (T2)", () => {
     expect(
       computeNetworkProvenance({ ...DEFAULT_WALLET_SETTINGS, networkId: "testnet" })
     ).not.toBe(baseline);
+    const twoEnabled = DEFAULT_WALLET_SETTINGS.rpcEndpoints.map((ep) => ({
+      ...ep,
+      enabled: true,
+    }));
     expect(
-      computeNetworkProvenance({ ...DEFAULT_WALLET_SETTINGS, requiredK: 1 })
-    ).not.toBe(baseline);
+      computeNetworkProvenance({
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: twoEnabled,
+        requiredK: 2,
+      })
+    ).not.toBe(
+      computeNetworkProvenance({
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: twoEnabled,
+        requiredK: 1,
+      })
+    );
     expect(
       computeNetworkProvenance({ ...DEFAULT_WALLET_SETTINGS, coinbaseTimelockBlocks: 101n })
     ).not.toBe(baseline);

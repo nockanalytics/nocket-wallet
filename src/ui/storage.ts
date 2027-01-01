@@ -136,7 +136,7 @@ interface SerializedSettingsPayload {
   readonly fiatPriceEnabled: boolean;
 }
 
-interface SerializedSettingsEnvelopeV1 {
+export interface SerializedSettingsEnvelopeV1 {
   readonly version: 1;
   readonly settings: SerializedSettingsPayload;
 }
@@ -179,7 +179,7 @@ export function serializeSettingsEnvelope(settings: WalletSettings): SerializedS
   };
 }
 
-function parseSettingsEnvelope(raw: unknown): WalletSettings {
+export function parseSettingsEnvelope(raw: unknown): WalletSettings {
   if (!isPlainRecord(raw) || !hasExactKeys(raw, SETTINGS_ENVELOPE_KEYS) || raw["version"] !== 1) {
     throw new SettingsStorageError("corrupt_settings", "Stored settings envelope is corrupt");
   }

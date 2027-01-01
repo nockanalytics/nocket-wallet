@@ -9,6 +9,7 @@ import {
   type DecoyCount,
   type WalletSettings,
 } from "../kernel/settings";
+import type { BroadcastResult } from "../kernel/transport";
 import { MAINNET_DECOY_POOL } from "./decoy-pool";
 
 /**
@@ -17,7 +18,7 @@ import { MAINNET_DECOY_POOL } from "./decoy-pool";
  */
 export const MAINNET_FILTER_EXPECTED_FIRST_HEIGHT = 40_960n;
 
-export const DEFAULT_DECOY_JITTER_MS = 120;
+export const DEFAULT_DECOY_JITTER_MS = 250;
 export const DEFAULT_SYNC_POLL_MS = 30_000;
 export const DEFAULT_WALLET_RPC_TIMEOUT_MS = 10_000;
 export const DEFAULT_BALANCE_PAGE_LIMIT = 200;
@@ -30,8 +31,54 @@ export const SW_RPC_TIMEOUT_OVERHEAD_MS = 5_000;
 export const DEFAULT_CONTROL_RPC_TIMEOUT_MS = 30_000;
 export const DEFAULT_LEADER_READY_TIMEOUT_MS = 15_000;
 export const DEFAULT_RESET_COMPLETION_TIMEOUT_MS = 15_000;
+export const DEFAULT_UI_CONTROL_RPC_TIMEOUT_MS =
+  DEFAULT_CONTROL_RPC_TIMEOUT_MS + SW_RPC_TIMEOUT_OVERHEAD_MS;
+export const DEFAULT_UI_BROADCAST_RPC_TIMEOUT_MS =
+  DEFAULT_CONTROL_RPC_TIMEOUT_MS + DEFAULT_LEADER_READY_TIMEOUT_MS + 2 * SW_RPC_TIMEOUT_OVERHEAD_MS;
+export const DEFAULT_UI_TX_ACCEPTED_RPC_TIMEOUT_MS =
+  DEFAULT_CONTROL_RPC_TIMEOUT_MS + DEFAULT_LEADER_READY_TIMEOUT_MS + 2 * SW_RPC_TIMEOUT_OVERHEAD_MS;
 export const MIN_POLL_INTERVAL_MS = 5_000;
 export const MAX_POLL_INTERVAL_MS = 300_000;
+
+/**
+ * Closed allowlist of Nockchain `WalletSendTransaction` upstream error tokens that positively
+ * prove the transaction was NOT admitted to the node's mempool (grounded in `nocket-wasm`
+ * `RPC_ERROR_CODES`). Any post-dispatch `acceptedCount === 0` error outside this set MUST be
+ * treated as indeterminate (`BroadcastIndeterminateError`) to prevent double-spend rollbacks.
+ */
+export const DEFINITIVE_BROADCAST_REJECTION_ERRORS: ReadonlySet<string> = new Set<string>([
+  "operator_error:invalid_request",
+  "operator_error:invalid_wire",
+  "operator_error:permission_denied",
+  "operator_error:nack_app_error",
+  "operator_error:poke_failed",
+]);
+
+/**
+ * Closed allowlist of pre-dispatch broadcast rejection codes where zero bytes left the device.
+ */
+export const PRE_DISPATCH_BROADCAST_REJECTION_CODES: ReadonlySet<string> = new Set<string>([
+  "invalid_raw_tx",
+  "not_configured",
+  "transport_not_configured",
+]);
+
+/**
+ * Fail-closed predicate returning `true` iff `result` represents a positively proven
+ * zero-acceptance broadcast safe for `executeSend()` to roll back (`SEC-01`, `SEC-09`, `TC-03`).
+ */
+export function isDefinitiveZeroAcceptBroadcast(result: BroadcastResult): boolean {
+  if (result.acceptedCount !== 0 || result.perUpstream.length === 0) {
+    return false;
+  }
+  return result.perUpstream.every(
+    (item) =>
+      !item.ok &&
+      typeof item.error === "string" &&
+      (DEFINITIVE_BROADCAST_REJECTION_ERRORS.has(item.error) ||
+        PRE_DISPATCH_BROADCAST_REJECTION_CODES.has(item.error))
+  );
+}
 
 /**
  * Single frozen registry of non-reducer cryptographic/filter/manifest integrity tamper codes

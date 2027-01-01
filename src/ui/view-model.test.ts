@@ -108,19 +108,34 @@ describe("view-model pure presentation & challenge helpers", () => {
   });
 
   it("derivePrivacyStripModel interpolates decoyCount, tipHeight, checkpointHeight, and quorum", () => {
-    const strip = derivePrivacyStripModel(
+    // Default single-RPC settings (requiredK === 1) MUST surface explicit amber single-RPC warning (`SEC-06`)
+    const singleStrip = derivePrivacyStripModel(
       makeVerifiedSnapshot(),
       { ...DEFAULT_WALLET_SETTINGS, decoyCount: 8 },
       null
     );
-    expect(strip.filterScanLabel).toBe("Local filter scan · 0 address queries");
-    expect(strip.decoyLabel).toBe("Decoys: 8");
-    expect(strip.tipLabel).toBe("PoW verified tip #123456");
-    expect(strip.anchorLabel).toBe("Bootstrap anchor #100000 · Mirror-pinned");
-    expect(strip.rpcHealthLabel).toBe("2 RPCs · 2/2 quorum");
-    expect(strip.rpcTone).toBe("green");
+    expect(singleStrip.filterScanLabel).toBe("Local filter scan · 0 address queries");
+    expect(singleStrip.decoyLabel).toBe("Decoys: 8");
+    expect(singleStrip.tipLabel).toBe("PoW verified tip #123456");
+    expect(singleStrip.anchorLabel).toBe("Bootstrap anchor #100000 · Mirror-pinned");
+    expect(singleStrip.rpcHealthLabel).toBe("1/1 · single RPC (no quorum)");
+    expect(singleStrip.rpcTone).toBe("amber");
 
-    // Fail-closed tip label: tamper_detected with a non-null tipHeight must NEVER claim "PoW verified tip"
+    // Multi-RPC 2/2 quorum shows green
+    const quorumStrip = derivePrivacyStripModel(
+      makeVerifiedSnapshot(),
+      {
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: DEFAULT_WALLET_SETTINGS.rpcEndpoints.map((ep) => ({ ...ep, enabled: true })),
+        requiredK: 2,
+        decoyCount: 8,
+      },
+      null
+    );
+    expect(quorumStrip.rpcHealthLabel).toBe("2 RPCs · 2/2 quorum");
+    expect(quorumStrip.rpcTone).toBe("green");
+
+    // Fail-closed tip label + red precedence: requiredK === 1 with active tamper/error MUST stay "red" (never downgraded to "amber")
     const tamperedStrip = derivePrivacyStripModel(
       {
         ...makeVerifiedSnapshot(),

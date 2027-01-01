@@ -1,12 +1,16 @@
 /**
  * Static canonical Nockchain mainnet Tip5 Base58 decoy pool (`SEC-06`).
  *
- * Contains 32 unique canonical Tip5 digests (zero user-derived data) pre-verified
- * against `nocket-wasm` `encodeWalletGetBalanceByFirstNameRequest`. Exceeds the
- * `decoyCount + 1` minimum (9) for the maximum `WalletSettings.decoyCount` (8).
+ * Contains 32 unique lightweight canonical Tip5 digests (zero user-derived data) pre-verified
+ * against `nocket-wasm` `encodeWalletGetBalanceByFirstNameRequest`. Exceeds the `decoyCount + 1`
+ * minimum (9) for the maximum `WalletSettings.decoyCount` (8).
+ *
+ * Threat-model note: static open-source decoys mitigate passive traffic correlation and casual
+ * request-log scraping across multiple independent RPC operators; they do NOT hide watched
+ * addresses from a single adversarial RPC operator when `requiredK === 1`.
  */
 export const MAINNET_DECOY_POOL: readonly string[] = Object.freeze([
-  "8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn",
+  "9XgPUx44j9gD3QRy88WzTrZP6ia1eUKgVnBZ5chtxUmpcMGKysJjvvp",
   "9EhcJiGhAPcWLYrR9DL4ZPjU2Z9XT6FT2ZFkEEwmSQv7ES2TMC7p6Up",
   "8VcYwRR5uzvBpYSDYqmek2jTLUhHckjVQ1vZ5EbWjPg7d8gNavecgoF",
   "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9",
