@@ -1,0 +1,61 @@
+{
+  "files": [
+    {
+      "byte_len": 11774,
+      "path": "client.js",
+      "sha256": "3cf50e1027f3e137822bf0f440ab55b809a54b7b46efddda7cd6c54fccb3f8ea"
+    },
+    {
+      "byte_len": 50621,
+      "path": "filters.js",
+      "sha256": "ee9ef1c881b05f10aefffddaea477edaf014e38d72dd9655c0d2dc04a7542886"
+    },
+    {
+      "byte_len": 1965,
+      "path": "index.js",
+      "sha256": "b9b8ff21e92b4488c610880accf18b70d7c3dc8646b60d5fbeecbded26ae9725"
+    },
+    {
+      "byte_len": 64781,
+      "path": "nocket_wasm.js",
+      "sha256": "0c9c888ce91c64daec7dd74419fe336b7e7f2dd80accd255eb5c7289d1fa469a"
+    },
+    {
+      "byte_len": 3089708,
+      "path": "nocket_wasm_bg.wasm",
+      "sha256": "cc2c3a6558d1b25420b79307fab49853033ae61aba989de6953262311d54d11d"
+    },
+    {
+      "byte_len": 15053,
+      "path": "opfs.js",
+      "sha256": "722a677c1816788b9f37f93760caebde57e56125fcb6225626dbeb112e37fa8a"
+    },
+    {
+      "byte_len": 54941,
+      "path": "packs.js",
+      "sha256": "a17c237b4f1e531e157248c71dfd83095be608e95d61a1e5fe3b24c1804977c5"
+    },
+    {
+      "byte_len": 18245,
+      "path": "sync.js",
+      "sha256": "7278da98a110a13515cf10f8215888e07c6e17ee1e206b6d41638d2313cc28f3"
+    },
+    {
+      "byte_len": 1736,
+      "path": "verify_worker.js",
+      "sha256": "329afa92d62716c946b8430e9124bbed7b5b3e8cc777079375327a69f829f48e"
+    },
+    {
+      "byte_len": 46231,
+      "path": "wallet_rpc.js",
+      "sha256": "40959595eed4f9915cd1722f4713e07e9011cdb4c0ecaa88b06b1e35bd73a810"
+    },
+    {
+      "byte_len": 33930,
+      "path": "worker.js",
+      "sha256": "5d5a651e14f03339520af8a6dc0678118a8ef1aa507381966d0bd9ca9281a7a8"
+    }
+  ],
+  "schema_version": 1,
+  "wasm_bindgen_version": "0.2.131"
+}

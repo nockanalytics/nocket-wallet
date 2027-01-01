@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Enforce UTC (+0000) commit timestamps on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BAD=0
+          while IFS='|' read -r sha ad cd; do
+            case "$ad" in
+              *" +0000") ;;
+              *) echo "error: commit $sha has non-UTC author date: $ad (commit with TZ=UTC)" >&2; BAD=1 ;;
+            esac
+            case "$cd" in
+              *" +0000") ;;
+              *) echo "error: commit $sha has non-UTC committer date: $cd (commit with TZ=UTC)" >&2; BAD=1 ;;
+            esac
+          done < <(git log --format='%H|%ai|%ci' "origin/${{ github.base_ref }}..HEAD^2")
+          test "$BAD" -eq 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check

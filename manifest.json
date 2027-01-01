@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Nocket Wallet",
+  "version": "0.1.0",
+  "description": "Open-source RPC-private Nockchain browser wallet with local PoW and compact-filter verification",
+  "permissions": ["storage", "alarms", "sidePanel", "offscreen"],
+  "host_permissions": [],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'"
+  },
+  "action": {
+    "default_title": "Nocket Wallet",
+    "default_popup": "index.html"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "src/background/index.ts",
+    "type": "module"
+  }
+}
