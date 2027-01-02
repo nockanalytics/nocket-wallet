@@ -523,8 +523,16 @@ describe("end-to-end atomic send orchestrator (T4)", () => {
             acceptedCount: 0,
             requiredK: 2,
             perUpstream: [
-              { origin: "https://grpc.nockanalytics.com", ok: false, error: "timeout" },
-              { origin: "https://rpc.nockchain.net", ok: false, error: "timeout" },
+              {
+                origin: "https://grpc.nockanalytics.com",
+                ok: false,
+                error: "operator_error:poke_failed",
+              },
+              {
+                origin: "https://rpc.nockchain.net",
+                ok: false,
+                error: "operator_error:invalid_request",
+              },
             ],
           };
         }
@@ -767,8 +775,16 @@ describe("end-to-end atomic send orchestrator (T4)", () => {
         acceptedCount: 0,
         requiredK: 2,
         perUpstream: [
-          { origin: "https://grpc.nockanalytics.com", ok: false },
-          { origin: "https://rpc.nockchain.net", ok: false },
+          {
+            origin: "https://grpc.nockanalytics.com",
+            ok: false,
+            error: "operator_error:poke_failed",
+          },
+          {
+            origin: "https://rpc.nockchain.net",
+            ok: false,
+            error: "operator_error:invalid_request",
+          },
         ],
       }),
     });
@@ -887,5 +903,141 @@ describe("end-to-end atomic send orchestrator (T4)", () => {
     expect(first.ok).toBe(true);
     expect(second).toMatchObject({ ok: false, code: "insufficient_funds" });
     expect(transport.broadcastPayloads).toHaveLength(1);
+  });
+
+  it("non_definitive_zero_accept_and_wysiwys_and_mid_sign_lock: fails closed on ambiguous zero-accept, expectedPlan drift, and lock before broadcast", async () => {
+    const { vault, pkh, simpleFirstName, coinbaseFirstName } = await createUnlockedTestVault();
+    const note = makeNote({
+      nameFirst: simpleFirstName,
+      idSeed: 91n,
+      originPage: 55_000n,
+      assetsNicks: 2_000_000n,
+      lockKind: "simple",
+    });
+
+    // 1. acceptedCount === 0 with non-definitive upstream error ("timeout") MUST NOT roll back!
+    const store1 = new LoggedUtxoStore();
+    store1.seed(
+      pkh,
+      makeReconciledState(pkh, [simpleFirstName, coinbaseFirstName], 60_000n, "blk-60000", [note])
+    );
+    const t1 = makeMockTransport({
+      snapshot: makeVerifiedSnapshot(
+        60_000n,
+        "blk-60000",
+        simpleFirstName,
+        2_000_000n,
+        coinbaseFirstName,
+        0n
+      ),
+      log: store1.log,
+      onBroadcast: async () => ({
+        acceptedCount: 0,
+        requiredK: 2,
+        perUpstream: [
+          { origin: "https://grpc.nockanalytics.com", ok: false, error: "timeout" },
+          { origin: "https://rpc.nockchain.net", ok: false, error: "operator_error:internal_error" },
+        ],
+      }),
+    });
+    const uncertainRes = await executeSend({
+      vault,
+      wasmApi,
+      transport: t1,
+      utxoStore: store1,
+      settings: DEFAULT_WALLET_SETTINGS,
+      accountIndex: 0,
+      recipientPkh,
+      amountNicks: 100_000n,
+      nowMs: 2_000,
+    });
+    expect(uncertainRes).toMatchObject({ ok: false, code: "broadcast_uncertain" });
+    expect(store1.peek(pkh)?.notes.get(note.noteId)?.lifecycle).toBe("in_flight");
+    expect(store1.peek(pkh)?.reservations.size).toBe(1);
+
+    // 2. WYSIWYS expectedPlan mismatch aborts BEFORE signing, reserving, or broadcasting
+    const store2 = new LoggedUtxoStore();
+    store2.seed(
+      pkh,
+      makeReconciledState(pkh, [simpleFirstName, coinbaseFirstName], 60_000n, "blk-60000", [note])
+    );
+    const t2 = makeMockTransport({
+      snapshot: makeVerifiedSnapshot(
+        60_000n,
+        "blk-60000",
+        simpleFirstName,
+        2_000_000n,
+        coinbaseFirstName,
+        0n
+      ),
+      log: store2.log,
+      onBroadcast: async () => {
+        throw new Error("must not broadcast on WYSIWYS mismatch");
+      },
+    });
+    const mismatched = await executeSend({
+      vault,
+      wasmApi,
+      transport: t2,
+      utxoStore: store2,
+      settings: DEFAULT_WALLET_SETTINGS,
+      accountIndex: 0,
+      recipientPkh,
+      amountNicks: 100_000n,
+      expectedPlan: {
+        inputNoteIds: [note.noteId],
+        selectedTotalNicks: note.assetsNicks,
+        amountNicks: 99_999n, // differs from reviewed/re-planned amount!
+        feeNicks: 258_048n,
+        minimumFeeNicks: 258_048n,
+        changeNicks: note.assetsNicks - 99_999n - 258_048n,
+      },
+      nowMs: 2_000,
+    });
+    expect(mismatched).toMatchObject({ ok: false, code: "intent_mismatch" });
+    expect(t2.broadcastPayloads).toHaveLength(0);
+    expect(store2.peek(pkh)?.reservations.size).toBe(0);
+
+    // 3. Locking the vault between signing and reserving aborts before reserve or broadcast
+    const store3 = new LoggedUtxoStore();
+    store3.seed(
+      pkh,
+      makeReconciledState(pkh, [simpleFirstName, coinbaseFirstName], 60_000n, "blk-60000", [note])
+    );
+    const t3 = makeMockTransport({
+      snapshot: makeVerifiedSnapshot(
+        60_000n,
+        "blk-60000",
+        simpleFirstName,
+        2_000_000n,
+        coinbaseFirstName,
+        0n
+      ),
+      log: store3.log,
+      onBroadcast: async () => {
+        throw new Error("must not broadcast after lock");
+      },
+    });
+    const origWithSigningKey = vault.withAccountSigningKey.bind(vault);
+    const spyVault = Object.create(vault) as WalletVault;
+    spyVault.withAccountSigningKey = async (idx, fn) => {
+      const res = await origWithSigningKey(idx, fn);
+      vault.lock();
+      return res;
+    };
+    const lockedMidSign = await executeSend({
+      vault: spyVault,
+      wasmApi,
+      transport: t3,
+      utxoStore: store3,
+      settings: DEFAULT_WALLET_SETTINGS,
+      accountIndex: 0,
+      recipientPkh,
+      amountNicks: 100_000n,
+      nowMs: 2_000,
+    });
+    expect(lockedMidSign).toMatchObject({ ok: false, code: "vault_error" });
+    expect(t3.broadcastPayloads).toHaveLength(0);
+    expect(store3.peek(pkh)?.reservations.size).toBe(0);
   });
 });

@@ -49,6 +49,7 @@ import {
   moldUiBroadcastResponse,
   moldUiSyncSnapshotEvent,
   UI_BRIDGE_CHANNEL_TAG,
+  UI_WATCH_PORT_NAME,
   type UiBridgeRequest,
 } from "../transport/ui-protocol";
 import { serializeSettingsEnvelope } from "./storage";
@@ -87,6 +88,7 @@ export interface UiChromeRuntimeBridgeLike {
   addMessageListener(
     listener: (message: unknown, sender: chrome.runtime.MessageSender) => void
   ): () => void;
+  connectWatchPort?(onDisconnect?: () => void): () => void;
 }
 
 export interface CreateBackgroundChainTransportOptions {
@@ -130,6 +132,32 @@ function createDefaultUiRuntimeBridge(): UiChromeRuntimeBridgeLike {
       chrome.runtime.onMessage.addListener(wrapped);
       return () => {
         chrome.runtime.onMessage.removeListener(wrapped);
+      };
+    },
+    connectWatchPort(onDisconnect?: () => void) {
+      if (typeof chrome.runtime.connect !== "function") {
+        return () => undefined;
+      }
+      const port = chrome.runtime.connect({ name: UI_WATCH_PORT_NAME });
+      let intentional = false;
+      const handleDisconnect = (): void => {
+        if (!intentional) {
+          onDisconnect?.();
+        }
+      };
+      port.onDisconnect?.addListener(handleDisconnect);
+      return () => {
+        intentional = true;
+        try {
+          port.onDisconnect?.removeListener(handleDisconnect);
+        } catch {
+          // Ignore listener removal errors on already-closed ports.
+        }
+        try {
+          port.disconnect();
+        } catch {
+          // Ignore disconnect errors on already-closed ports.
+        }
       };
     },
   };
@@ -188,6 +216,40 @@ export function createBackgroundChainTransport(
     }
   }
 
+  let disconnectWatchPort: (() => void) | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  const ensureWatchPort = (): void => {
+    if (
+      disposed ||
+      manifestParityError !== null ||
+      disconnectWatchPort !== null ||
+      typeof runtimeBridge.connectWatchPort !== "function"
+    ) {
+      return;
+    }
+    try {
+      disconnectWatchPort = runtimeBridge.connectWatchPort(() => {
+        disconnectWatchPort = null;
+        if (disposed || reconnectTimer !== null) {
+          return;
+        }
+        reconnectTimer = globalThis.setTimeout(() => {
+          reconnectTimer = null;
+          if (disposed) {
+            return;
+          }
+          ensureWatchPort();
+          if (activeWatch !== null) {
+            void setWatchState(activeWatch.firstNames, activeWatch.lockKinds).catch(() => undefined);
+          }
+        }, 0);
+      });
+    } catch {
+      disconnectWatchPort = null;
+    }
+  };
+  ensureWatchPort();
+
   const removeListener = runtimeBridge.addMessageListener((message, sender) => {
     if (disposed || manifestParityError !== null) {
       return;
@@ -229,6 +291,7 @@ export function createBackgroundChainTransport(
   ): Promise<SyncSnapshot> {
     try {
       assertLive();
+      ensureWatchPort();
       const settingsEnvelope = serializeSettingsEnvelope(settings);
       const req: UiBridgeRequest = Object.freeze({
         channel: UI_BRIDGE_CHANNEL_TAG,
@@ -285,6 +348,7 @@ export function createBackgroundChainTransport(
     lockKinds: ReadonlyMap<string, LockKind>
   ): Promise<void> {
     assertLive();
+    ensureWatchPort();
     const frozenFirstNames = Object.freeze([...firstNames]);
     const req: UiBridgeRequest = Object.freeze({
       channel: UI_BRIDGE_CHANNEL_TAG,
@@ -556,7 +620,15 @@ export function createBackgroundChainTransport(
     }
     disposed = true;
     activeWatch = null;
+    if (reconnectTimer !== null) {
+      globalThis.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     removeListener();
+    if (disconnectWatchPort !== null) {
+      disconnectWatchPort();
+      disconnectWatchPort = null;
+    }
     subscribers.clear();
   }
 

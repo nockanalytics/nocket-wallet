@@ -442,6 +442,8 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
     state = mustReduce(state, {
       type: "reconcile",
       quorum: makeQuorum(25n, "blk-25", [changeNote, externalDepositSameAmount]),
+      verifiedTip: { height: 25n, blockId: "blk-25" },
+      txAcceptedByTxId: new Map([["tx-send", true]]),
       expectedProvenance: PROVENANCE_A,
       watchedFirstNames: WATCHED,
       nowMs: 200,
@@ -500,10 +502,11 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
     });
     state = mustReduce(state, { type: "mark_broadcasted", txId: "tx-uses-n10-n12" });
 
-    // Reorg back to height 11 -> n12 (origin 12 > 11) is orphaned, n10 survives & must be released to available
+    // Reorg back to height 11 (PoW-verified) -> n12 (origin 12 > 11) is orphaned, n10 survives & must be released to available
     state = mustReduce(state, {
       type: "reconcile",
       quorum: makeQuorum(11n, "blk-11b", [n10]),
+      verifiedTip: { height: 11n, blockId: "blk-11b" },
       expectedProvenance: PROVENANCE_A,
       watchedFirstNames: WATCHED,
       nowMs: 120,
@@ -611,6 +614,8 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
     state = mustReduce(state, {
       type: "reconcile",
       quorum: makeQuorum(15n, "blk-15", []),
+      verifiedTip: { height: 15n, blockId: "blk-15" },
+      txAcceptedByTxId: new Map([["tx-never-broadcasted", false]]),
       expectedProvenance: PROVENANCE_A,
       watchedFirstNames: WATCHED,
       nowMs: 190,
@@ -620,7 +625,7 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
     expect(extTx?.failureReason).toEqual({ kind: "input_spent_externally" });
     expect(state.reservations.size).toBe(0);
 
-    // 5. Partial external spend: 1 of 2 inputs disappears -> surviving input released to available, tx fails input_spent_externally
+    // 5. Partial omission on reserved (broadcast_uncertain) reservation MUST NOT unlock surviving input even if txAccepted=false
     const p1 = makeNote({
       nameFirst: FN_SIMPLE,
       nameLast: "p1",
@@ -638,6 +643,7 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
     state = mustReduce(state, {
       type: "reconcile",
       quorum: makeQuorum(16n, "blk-16", [p1, p2]),
+      verifiedTip: { height: 16n, blockId: "blk-16" },
       expectedProvenance: PROVENANCE_A,
       watchedFirstNames: WATCHED,
       nowMs: 200,
@@ -655,20 +661,33 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
       expectedProvenance: PROVENANCE_A,
       nowMs: 210,
     });
-    state = mustReduce(state, { type: "mark_broadcasted", txId: "tx-partial" });
     state = mustReduce(state, {
       type: "reconcile",
       quorum: makeQuorum(17n, "blk-17", [p2]),
+      verifiedTip: { height: 17n, blockId: "blk-17" },
+      txAcceptedByTxId: new Map([["tx-partial", false]]),
       expectedProvenance: PROVENANCE_A,
       watchedFirstNames: WATCHED,
       nowMs: 220,
     });
-    expect(state.notes.get(p1.noteId)?.lifecycle).toBe("spent");
-    expect(state.notes.get(p2.noteId)?.lifecycle).toBe("available");
-    expect(state.notes.get(p2.noteId)?.reservedByTxId).toBeNull();
+    expect(state.reservations.has("tx-partial")).toBe(true);
+    expect(state.notes.get(p1.noteId)?.lifecycle).toBe("in_flight");
+    expect(state.notes.get(p2.noteId)?.lifecycle).toBe("in_flight");
+    expect(state.notes.get(p2.noteId)?.reservedByTxId).toBe("tx-partial");
     const partialTx = state.activities.find((a) => a.id === "tx-partial");
-    expect(partialTx?.status).toBe("failed");
-    expect(partialTx?.failureReason).toEqual({ kind: "input_spent_externally" });
+    expect(partialTx?.status).toBe("pending");
+
+    // 6. Unverified lower-height snapshot on reserved (broadcast_uncertain) reservation also preserves inputs in_flight
+    const afterUnverifiedLower = mustReduce(state, {
+      type: "reconcile",
+      quorum: makeQuorum(15n, "blk-15-spoof", []),
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 230,
+    });
+    expect(afterUnverifiedLower.reservations.has("tx-partial")).toBe(true);
+    expect(afterUnverifiedLower.notes.get(p1.noteId)?.lifecycle).toBe("in_flight");
+    expect(afterUnverifiedLower.notes.get(p2.noteId)?.lifecycle).toBe("in_flight");
   });
 
   it("provenance_invalidation: rejects stale provenance reserves and wipes stale cache on provenance switch", () => {
@@ -1063,5 +1082,196 @@ describe("UTXO kernel reducer and peeks (T3)", () => {
       ok: false,
       code: "malformed_watch_entry",
     });
+  });
+
+  it("unverified_lower_height_and_partial_omission_preserve_broadcasted: never unlocks broadcasted inputs on unverified lower height or partial omission", () => {
+    const n1 = makeNote({
+      nameFirst: FN_SIMPLE,
+      nameLast: "u1",
+      originPage: 10n,
+      assetsNicks: 60_000n,
+      lockKind: "simple",
+    });
+    const n2 = makeNote({
+      nameFirst: FN_SIMPLE,
+      nameLast: "u2",
+      originPage: 12n,
+      assetsNicks: 40_000n,
+      lockKind: "simple",
+    });
+
+    let state = mustReduce(createEmptyAccountUtxoState("acct-0", PROVENANCE_A), {
+      type: "reconcile",
+      quorum: makeQuorum(12n, "blk-12", [n1, n2]),
+      verifiedTip: { height: 12n, blockId: "blk-12" },
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 100,
+    });
+    state = mustReduce(state, {
+      type: "reserve",
+      txId: "tx-bcast",
+      noteIds: [n1.noteId, n2.noteId],
+      recipientPkh: "Recip1",
+      amountNicks: 90_000n,
+      feeNicks: 10_000n,
+      changeNicks: 0n,
+      verifiedTipHeight: 12n,
+      coinbaseTimelockBlocks: 100n,
+      expectedProvenance: PROVENANCE_A,
+      nowMs: 110,
+    });
+    state = mustReduce(state, { type: "mark_broadcasted", txId: "tx-bcast" });
+
+    // 1. Unverified lower-height snapshot (verifiedTip omitted) MUST preserve broadcasted reservation & both inputs in_flight
+    const afterUnverifiedLower = mustReduce(state, {
+      type: "reconcile",
+      quorum: makeQuorum(11n, "blk-11-spoof", [n1]),
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 120,
+    });
+    expect(afterUnverifiedLower.reservations.has("tx-bcast")).toBe(true);
+    expect(afterUnverifiedLower.notes.get(n1.noteId)?.lifecycle).toBe("in_flight");
+    expect(afterUnverifiedLower.notes.get(n2.noteId)?.lifecycle).toBe("in_flight");
+
+    // 2. Partial omission (n1 still present, n2 missing) MUST NOT unlock n1 or drop broadcasted reservation
+    const afterPartialOmission = mustReduce(state, {
+      type: "reconcile",
+      quorum: makeQuorum(13n, "blk-13", [n1]),
+      verifiedTip: { height: 13n, blockId: "blk-13" },
+      txAcceptedByTxId: new Map([["tx-bcast", false]]),
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 130,
+    });
+    expect(afterPartialOmission.reservations.has("tx-bcast")).toBe(true);
+    expect(afterPartialOmission.notes.get(n1.noteId)?.lifecycle).toBe("in_flight");
+    expect(afterPartialOmission.notes.get(n2.noteId)?.lifecycle).toBe("in_flight");
+  });
+
+  it("higher_height_reorg_and_broadcast_uncertain_finality: resolves vanished inputs strictly via txAcceptedByTxId", () => {
+    const n1 = makeNote({
+      nameFirst: FN_SIMPLE,
+      nameLast: "f1",
+      originPage: 10n,
+      assetsNicks: 100_000n,
+      lockKind: "simple",
+    });
+
+    const base = mustReduce(createEmptyAccountUtxoState("acct-0", PROVENANCE_A), {
+      type: "reconcile",
+      quorum: makeQuorum(20n, "blk-20", [n1]),
+      verifiedTip: { height: 20n, blockId: "blk-20" },
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 100,
+    });
+    const reserved = mustReduce(base, {
+      type: "reserve",
+      txId: "tx-uncertain",
+      noteIds: [n1.noteId],
+      recipientPkh: "Recip1",
+      amountNicks: 80_000n,
+      feeNicks: 20_000n,
+      changeNicks: 0n,
+      verifiedTipHeight: 20n,
+      coinbaseTimelockBlocks: 100n,
+      expectedProvenance: PROVENANCE_A,
+      nowMs: 110,
+    });
+    const broadcasted = mustReduce(reserved, { type: "mark_broadcasted", txId: "tx-uncertain" });
+
+    // A. Higher-height reorg / conflicting spend: broadcasted inputs vanish + accepted === false -> FAILED (never confirmed!)
+    const reorgFailed = mustReduce(broadcasted, {
+      type: "reconcile",
+      quorum: makeQuorum(22n, "blk-22-fork", []),
+      verifiedTip: { height: 22n, blockId: "blk-22-fork" },
+      txAcceptedByTxId: new Map([["tx-uncertain", false]]),
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 200,
+    });
+    expect(reorgFailed.reservations.size).toBe(0);
+    expect(reorgFailed.activities.find((a) => a.id === "tx-uncertain")?.status).toBe("failed");
+
+    // B. broadcast_uncertain (status === "reserved") mines on-chain: inputs vanish + accepted === true -> CONFIRMED!
+    const uncertainMined = mustReduce(reserved, {
+      type: "reconcile",
+      quorum: makeQuorum(22n, "blk-22", []),
+      verifiedTip: { height: 22n, blockId: "blk-22" },
+      txAcceptedByTxId: new Map([["tx-uncertain", true]]),
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 200,
+    });
+    expect(uncertainMined.reservations.size).toBe(0);
+    expect(uncertainMined.activities.find((a) => a.id === "tx-uncertain")?.status).toBe("confirmed");
+
+    // C. Unresolved txAcceptedByTxId (missing entry) -> preserves BOTH reserved & broadcasted in_flight
+    const stillPending = mustReduce(broadcasted, {
+      type: "reconcile",
+      quorum: makeQuorum(22n, "blk-22", []),
+      verifiedTip: { height: 22n, blockId: "blk-22" },
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 200,
+    });
+    expect(stillPending.reservations.has("tx-uncertain")).toBe(true);
+    expect(stillPending.notes.get(n1.noteId)?.lifecycle).toBe("in_flight");
+  });
+
+  it("advance_zero_hit: advances verified monotonic tip with zero RPCs when WatchLedger matches and refuses with active reservations or drift", () => {
+    const n1 = makeNote({
+      nameFirst: FN_SIMPLE,
+      nameLast: "z1",
+      originPage: 10n,
+      assetsNicks: 50_000n,
+      lockKind: "simple",
+    });
+    const state = mustReduce(createEmptyAccountUtxoState("acct-0", PROVENANCE_A), {
+      type: "reconcile",
+      quorum: makeQuorum(20n, "blk-20", [n1]),
+      verifiedTip: { height: 20n, blockId: "blk-20" },
+      expectedProvenance: PROVENANCE_A,
+      watchedFirstNames: WATCHED,
+      nowMs: 100,
+    });
+
+    const snap21 = makeVerifiedSnapshot({
+      tipHeight: 21n,
+      tipBlockId: "blk-21",
+      filterTipHeight: 21n,
+      watchBalances: [
+        [FN_SIMPLE, { status: "exact", balanceNicks: 50_000n }],
+        [FN_COINBASE, { status: "exact", balanceNicks: 0n }],
+      ],
+    });
+    const advanced = mustReduce(state, {
+      type: "advance_zero_hit",
+      syncSnapshot: snap21,
+      watchedFirstNames: WATCHED,
+      expectedProvenance: PROVENANCE_A,
+    });
+    expect(advanced.lastReconciledHeight).toBe(21n);
+    expect(advanced.lastReconciledBlockId).toBe("blk-21");
+
+    // Refuses if WatchLedger balance changed (hit occurred!)
+    const hitSnap = makeVerifiedSnapshot({
+      tipHeight: 22n,
+      tipBlockId: "blk-22",
+      filterTipHeight: 22n,
+      watchBalances: [
+        [FN_SIMPLE, { status: "exact", balanceNicks: 75_000n }],
+        [FN_COINBASE, { status: "exact", balanceNicks: 0n }],
+      ],
+    });
+    const rejected = reduceUtxo(advanced, {
+      type: "advance_zero_hit",
+      syncSnapshot: hitSnap,
+      watchedFirstNames: WATCHED,
+      expectedProvenance: PROVENANCE_A,
+    });
+    expect(rejected.ok).toBe(false);
   });
 });

@@ -18,6 +18,7 @@ import {
   createEmptyAccountUtxoState,
   crossCheckWatchLedger,
   extractVerifiedTipHeight,
+  reduceUtxo,
   type AccountBalanceSummary,
   type AccountUtxoState,
   type IntegrityCheckResult,
@@ -74,7 +75,6 @@ export type OnboardingDraft =
     }
   | {
       readonly step: "import";
-      readonly mnemonic: string;
       readonly idleEpoch: number;
     };
 
@@ -194,13 +194,14 @@ export type WalletEvent =
   | { readonly type: "backup_confirmed" }
   | { readonly type: "verify_words_submitted"; readonly answers: readonly [string, string, string] }
   | { readonly type: "start_import" }
-  | { readonly type: "update_import_mnemonic"; readonly mnemonic: string }
   | { readonly type: "cancel_onboarding" }
   | { readonly type: "onboarding_idle_timeout"; readonly idleEpoch: number }
   | {
       readonly type: "submit_onboarding_password";
       readonly password: string;
       readonly confirmPassword: string;
+      /** Provided exclusively by local component state on the `"import"` step (never persisted on `WalletUiState`). */
+      readonly mnemonic?: string;
     }
   | { readonly type: "onboarding_failed"; readonly sessionEpoch: number; readonly code: UiActionErrorCode }
   | { readonly type: "submit_unlock"; readonly password: string }
@@ -339,6 +340,14 @@ export type WalletCard =
       readonly accountIndex: number;
       readonly accountPkh: string;
       readonly provenance: string;
+    }
+  | {
+      readonly type: "persist_zero_hit_tip";
+      readonly sessionEpoch: number;
+      readonly accountPkh: string;
+      readonly syncSnapshot: SyncSnapshot;
+      readonly expectedProvenance: string;
+      readonly watchedFirstNames: readonly [string, string];
     }
   | {
       readonly type: "estimate_send";
@@ -494,23 +503,108 @@ function invalidateReviewIfNeeded(
   });
 }
 
-function shouldAutoReconcile(state: ReadyWalletState): boolean {
+function watchBalanceChangedForAccount(
+  prevSnap: SyncSnapshot,
+  nextSnap: SyncSnapshot,
+  account: DerivedAccount
+): boolean {
+  for (const fn of [account.simpleFirstName, account.coinbaseFirstName]) {
+    const a = prevSnap.watchBalancesByFirstName.get(fn);
+    const b = nextSnap.watchBalancesByFirstName.get(fn);
+    if (a === undefined && b === undefined) {
+      continue;
+    }
+    if (a === undefined || b === undefined) {
+      return true;
+    }
+    if (
+      a.status !== b.status ||
+      a.balanceNicks !== b.balanceNicks ||
+      a.minNicks !== b.minNicks ||
+      a.maxNicks !== b.maxNicks
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type AutoReconcileDecision =
+  | { readonly kind: "reconcile" }
+  | { readonly kind: "zero_hit_advance"; readonly advancedState: AccountUtxoState }
+  | { readonly kind: "none" };
+
+/**
+ * Decide whether a new verified `SyncSnapshot` requires an RPC UTXO fetch (`PRIV-01`).
+ * Never polls `fetchQuorumNotesByFirstName` on zero-hit blocks when the account is already
+ * hydrated, has zero active reservations, and local WatchLedger balances are unchanged and
+ * consistent with cached UTXOs.
+ */
+function classifyAutoReconcile(
+  prevSnapshot: SyncSnapshot,
+  state: ReadyWalletState
+): AutoReconcileDecision {
   if (state.sendInFlight || state.isSyncingNotes) {
-    return false;
+    return { kind: "none" };
   }
   if (state.syncSnapshot.state !== "verified" || state.syncSnapshot.error !== null) {
-    return false;
+    return { kind: "none" };
   }
   const tipHeight = state.syncSnapshot.tipHeight;
   const tipBlockId = state.syncSnapshot.tipBlockId;
   if (tipHeight === null || tipBlockId === null) {
-    return false;
+    return { kind: "none" };
   }
-  return (
+
+  const expectedProvenance = selectProvenance(state.settings);
+  // 1. Initial account hydration or provenance change -> must fetch from quorum RPC.
+  if (
+    state.utxoState.lastReconciledHeight === null ||
+    state.utxoState.lastReconciledBlockId === null ||
+    state.utxoState.provenance !== expectedProvenance
+  ) {
+    return { kind: "reconcile" };
+  }
+
+  const tipChanged =
     state.utxoState.lastReconciledHeight !== tipHeight ||
-    state.utxoState.lastReconciledBlockId !== tipBlockId ||
-    state.utxoState.provenance !== selectProvenance(state.settings)
-  );
+    state.utxoState.lastReconciledBlockId !== tipBlockId;
+
+  // 2. Same-height or lower-height reorg -> must reconcile against quorum RPC.
+  if (tipHeight <= state.utxoState.lastReconciledHeight && tipChanged) {
+    return { kind: "reconcile" };
+  }
+
+  // 3. Post-send reconciliation -> settle active reservations when tip advances.
+  if (state.utxoState.reservations.size > 0 && tipChanged) {
+    return { kind: "reconcile" };
+  }
+
+  // 4. Local filter-hit block -> WatchLedger balance entry changed for a watched first_name.
+  const active = selectActiveAccount(state);
+  if (watchBalanceChangedForAccount(prevSnapshot, state.syncSnapshot, active)) {
+    return { kind: "reconcile" };
+  }
+
+  // 5. Monotonic zero-hit tip advance -> advance tip locally with 0 RPC queries if filters caught up.
+  if (
+    tipHeight > state.utxoState.lastReconciledHeight &&
+    state.syncSnapshot.filterTipHeight === tipHeight
+  ) {
+    const candidate = reduceUtxo(state.utxoState, {
+      type: "advance_zero_hit",
+      syncSnapshot: state.syncSnapshot,
+      expectedProvenance,
+      watchedFirstNames: [active.simpleFirstName, active.coinbaseFirstName],
+    });
+    if (candidate.ok) {
+      return { kind: "zero_hit_advance", advancedState: candidate.state };
+    }
+    // WatchLedger disagreed with cached UTXOs (e.g. hit occurred across reconnect) -> reconcile!
+    return { kind: "reconcile" };
+  }
+
+  return { kind: "none" };
 }
 
 // ---------------------------------------------------------------------------
@@ -697,29 +791,11 @@ export function reduceWalletUi(state: WalletUiState, event: WalletEvent): Reduce
           nextIdleEpoch: idleEpoch + 1,
           onboarding: Object.freeze({
             step: "import",
-            mnemonic: "",
             idleEpoch,
           }),
           errorCode: null,
         }),
         cards: Object.freeze([{ type: "arm_onboarding_idle_timer", idleEpoch }]),
-      };
-    }
-
-    case "update_import_mnemonic": {
-      if (state.phase !== "onboarding" || state.onboarding.step !== "import") {
-        return { state, cards: NO_CARDS };
-      }
-      return {
-        state: Object.freeze({
-          ...state,
-          onboarding: Object.freeze({
-            ...state.onboarding,
-            mnemonic: event.mnemonic,
-          }),
-          errorCode: null,
-        }),
-        cards: NO_CARDS,
       };
     }
 
@@ -774,7 +850,8 @@ export function reduceWalletUi(state: WalletUiState, event: WalletEvent): Reduce
           cards: NO_CARDS,
         };
       }
-      const mnemonic = state.onboarding.mnemonic;
+      const mnemonic =
+        state.onboarding.step === "import" ? (event.mnemonic ?? "") : state.onboarding.mnemonic;
       return {
         state: Object.freeze({
           ...state,
@@ -1178,8 +1255,34 @@ export function reduceWalletUi(state: WalletUiState, event: WalletEvent): Reduce
         ...state,
         syncSnapshot: event.snapshot,
       });
+      const decision = classifyAutoReconcile(state.syncSnapshot, nextReady);
+      if (decision.kind === "zero_hit_advance") {
+        const active = selectActiveAccount(nextReady);
+        const expectedProvenance = selectProvenance(nextReady.settings);
+        nextReady = Object.freeze({
+          ...nextReady,
+          utxoState: decision.advancedState,
+        });
+        nextReady = invalidateReviewIfNeeded(state, nextReady, false);
+        return {
+          state: nextReady,
+          cards: Object.freeze([
+            {
+              type: "persist_zero_hit_tip",
+              sessionEpoch: nextReady.sessionEpoch,
+              accountPkh: active.pkh,
+              syncSnapshot: event.snapshot,
+              expectedProvenance,
+              watchedFirstNames: Object.freeze([
+                active.simpleFirstName,
+                active.coinbaseFirstName,
+              ] as const),
+            },
+          ]),
+        };
+      }
       nextReady = invalidateReviewIfNeeded(state, nextReady, false);
-      if (shouldAutoReconcile(nextReady)) {
+      if (decision.kind === "reconcile") {
         const nextSyncEpoch = nextReady.syncEpoch + 1;
         const active = selectActiveAccount(nextReady);
         return {

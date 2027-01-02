@@ -23,6 +23,7 @@ import {
 } from "../transport/sender-auth";
 import {
   UI_BRIDGE_CHANNEL_TAG,
+  UI_WATCH_PORT_NAME,
   type UiBridgeRequest,
   type UiSyncSnapshotEvent,
 } from "../transport/ui-protocol";
@@ -316,7 +317,7 @@ describe("BackgroundUiBridge + createBackgroundChainTransport full JSON wire & d
     const lastConfigure = [...offscreenRequests].reverse().find((r) => r.type === "configure");
     expect(lastConfigure?.type).toBe("configure");
     if (lastConfigure?.type === "configure") {
-      expect(lastConfigure.config.watchlist).toEqual([FN_A, FN_B]);
+      expect(lastConfigure.config.watchlist).toEqual([FN_A, FN_B].sort());
     }
 
     // Cold-SW wake: instantiate fresh BackgroundUiBridge and send `ui_fetch_quorum_notes` directly!
@@ -611,5 +612,179 @@ describe("BackgroundUiBridge + createBackgroundChainTransport full JSON wire & d
     expect(new BroadcastIndeterminateError("indeterminate_upstream").reason).toBe(
       "indeterminate_upstream"
     );
+  });
+
+  it("port_backed_multi_surface_watchlist_union: maintains union across popup and sidepanel and clears only when last unlocked view disconnects", async () => {
+    const watchCalls: { firstNames: readonly string[]; lockKinds: ReadonlyMap<string, string> }[] = [];
+    const fakeSwTransport = {
+      configure: async () => ({
+        state: "verified" as const,
+        tipHeight: 210_900n,
+        tipBlockId: FN_A,
+        checkpointHeight: null,
+        checkpointId: null,
+        filterTipHeight: 210_900n,
+        watchBalancesByFirstName: new Map(),
+        error: null,
+      }),
+      setFirstNameLockKinds: async () => undefined,
+      refreshSyncSnapshot: async () => ({
+        state: "verified" as const,
+        tipHeight: 210_900n,
+        tipBlockId: FN_A,
+        checkpointHeight: null,
+        checkpointId: null,
+        filterTipHeight: 210_900n,
+        watchBalancesByFirstName: new Map(),
+        error: null,
+      }),
+      syncNow: async () => undefined,
+      setWatchState: async (firstNames: readonly string[], lockKinds: ReadonlyMap<string, "simple" | "coinbase">) => {
+        watchCalls.push({ firstNames: [...firstNames], lockKinds: new Map(lockKinds) });
+      },
+      getSyncSnapshot: () => ({
+        state: "verified" as const,
+        tipHeight: 210_900n,
+        tipBlockId: FN_A,
+        checkpointHeight: null,
+        checkpointId: null,
+        filterTipHeight: 210_900n,
+        watchBalancesByFirstName: new Map(),
+        error: null,
+      }),
+      subscribeSync: () => () => undefined,
+      setWatchlist: async (firstNames: readonly string[]) => {
+        watchCalls.push({ firstNames: [...firstNames], lockKinds: new Map() });
+      },
+      fetchQuorumNotesByFirstName: async () => ({
+        ok: true as const,
+        height: 210_900n,
+        blockId: FN_A,
+        notesByFirstName: new Map(),
+      }),
+      broadcastTransaction: async () => ({ acceptedCount: 1, requiredK: 1, perUpstream: [] }),
+      checkTransactionAccepted: async () => ({ ok: true as const, accepted: true }),
+      resetLocalState: async () => undefined,
+      destroy: () => undefined,
+    };
+
+    const settingsStorage = new MemorySettingsStorage();
+    await settingsStorage.setSettings(DEFAULT_WALLET_SETTINGS);
+    const uiBridge = new BackgroundUiBridge({
+      transport: fakeSwTransport,
+      settingsStorage,
+    });
+
+    const connectListeners: ((port: chrome.runtime.Port) => void)[] = [];
+    const messageListeners: ((
+      msg: unknown,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (resp: unknown) => void
+    ) => boolean | undefined)[] = [];
+
+    const mockRuntime = {
+      id: EXT_ID,
+      getURL: (p: string) => `${EXT_ORIGIN}/${p}`,
+      onMessage: {
+        addListener: (
+          l: (
+            msg: unknown,
+            sender: chrome.runtime.MessageSender,
+            sendResponse: (resp: unknown) => void
+          ) => boolean | undefined
+        ) => {
+          messageListeners.push(l);
+        },
+        removeListener: () => undefined,
+      },
+      onConnect: {
+        addListener: (l: (port: chrome.runtime.Port) => void) => {
+          connectListeners.push(l);
+        },
+        removeListener: () => undefined,
+      },
+    } as unknown as typeof chrome.runtime;
+
+    const detach = attachBackgroundUiBridgeListener({ bridge: uiBridge, runtime: mockRuntime });
+
+    const makePort = (sender: chrome.runtime.MessageSender) => {
+      const disconnectCbs: (() => void)[] = [];
+      let disconnected = false;
+      const port = {
+        name: UI_WATCH_PORT_NAME,
+        sender,
+        disconnect: () => {
+          disconnected = true;
+        },
+        onDisconnect: {
+          addListener: (cb: () => void) => {
+            disconnectCbs.push(cb);
+          },
+        },
+      } as unknown as chrome.runtime.Port;
+      return {
+        port,
+        isDisconnected: () => disconnected,
+        triggerDisconnect: () => {
+          for (const cb of disconnectCbs) cb();
+        },
+      };
+    };
+
+    const popupSender: chrome.runtime.MessageSender = {
+      id: EXT_ID,
+      origin: EXT_ORIGIN,
+      url: POPUP_URL,
+      documentId: "doc-popup",
+    };
+    const sidepanelSender: chrome.runtime.MessageSender = {
+      id: EXT_ID,
+      origin: EXT_ORIGIN,
+      url: SIDEPANEL_URL,
+      documentId: "doc-sidepanel",
+    };
+
+    const popupPort = makePort(popupSender);
+    const sidepanelPort = makePort(sidepanelSender);
+    for (const l of connectListeners) {
+      l(popupPort.port);
+      l(sidepanelPort.port);
+    }
+
+    const sendMsg = (msg: UiBridgeRequest, sender: chrome.runtime.MessageSender) =>
+      new Promise<unknown>((resolve) => {
+        for (const l of messageListeners) {
+          l(msg, sender, resolve);
+        }
+      });
+
+    // Popup watches FN_A; Sidepanel watches FN_B -> union is [FN_A, FN_B]
+    await sendMsg(
+      { channel: UI_BRIDGE_CHANNEL_TAG, type: "ui_set_watch_state", firstNames: [FN_A], lockKinds: [[FN_A, "simple"]] },
+      popupSender
+    );
+    await sendMsg(
+      { channel: UI_BRIDGE_CHANNEL_TAG, type: "ui_set_watch_state", firstNames: [FN_B], lockKinds: [[FN_B, "coinbase"]] },
+      sidepanelSender
+    );
+    const lastUnion = watchCalls[watchCalls.length - 1];
+    expect(lastUnion?.firstNames).toEqual([FN_A, FN_B].sort());
+
+    // Popup closes/disconnects -> Sidepanel's FN_B MUST stay active!
+    popupPort.triggerDisconnect();
+    await vi.waitFor(() => {
+      const latest = watchCalls[watchCalls.length - 1];
+      expect(latest?.firstNames).toEqual([FN_B]);
+    });
+
+    // Sidepanel disconnects -> 0 unlocked views remain -> transport watchlist cleared to []
+    sidepanelPort.triggerDisconnect();
+    await vi.waitFor(() => {
+      const latest = watchCalls[watchCalls.length - 1];
+      expect(latest?.firstNames).toEqual([]);
+    });
+
+    detach();
+    uiBridge.destroy();
   });
 });

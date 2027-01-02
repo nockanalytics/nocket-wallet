@@ -123,13 +123,17 @@ const DEFAULT_TIMER: TimerDriver = {
 // Per-key in-process FIFO fallback lock used when `navigator.locks` is unavailable.
 const fallbackLockTails = new Map<string, Promise<void>>();
 
-async function withCrossSurfaceLock<T>(lockName: string, fn: () => Promise<T>): Promise<T> {
+async function withCrossSurfaceLock<T>(
+  lockName: string,
+  fn: () => Promise<T>,
+  mode: "exclusive" | "shared" = "exclusive"
+): Promise<T> {
   if (
     typeof navigator !== "undefined" &&
     navigator.locks !== undefined &&
     typeof navigator.locks.request === "function"
   ) {
-    return navigator.locks.request(lockName, fn);
+    return navigator.locks.request(lockName, { mode }, fn);
   }
 
   const prev = fallbackLockTails.get(lockName) ?? Promise.resolve();
@@ -287,12 +291,21 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
     },
   };
 
+  const hasEnvelopeObserver = typeof options.utxoStore.setEnvelopeObserver === "function";
+  if (hasEnvelopeObserver) {
+    options.utxoStore.setEnvelopeObserver?.((key, rawEnvelope) => {
+      recordSelfWrite(key, fingerprintChangeValue(rawEnvelope));
+    });
+  }
+
   const trackedUtxoStore: PersistentUtxoStateStore = {
     getStorageKey: (accountPkh) => options.utxoStore.getStorageKey(accountPkh),
     getState: (accountPkh) => options.utxoStore.getState(accountPkh),
     setState: async (accountPkh, nextState) => {
-      const key = await options.utxoStore.getStorageKey(accountPkh);
-      recordSelfWrite(key, fingerprintChangeValue(serializeUtxoEnvelope(nextState)));
+      if (!hasEnvelopeObserver) {
+        const key = await options.utxoStore.getStorageKey(accountPkh);
+        recordSelfWrite(key, fingerprintChangeValue(serializeUtxoEnvelope(nextState)));
+      }
       await options.utxoStore.setState(accountPkh, nextState);
     },
     clearAll: async () => {
@@ -341,6 +354,7 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
     now,
     timer: vaultTimer,
   });
+  options.utxoStore.setCacheKeyProvider?.(() => vault.getUtxoCacheKey());
 
   const applyWatchStateToTransport = async (accounts: readonly DerivedAccount[]): Promise<void> => {
     const watch = buildAccountWatchState(accounts);
@@ -445,9 +459,15 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
       case "reset_corrupt_utxo": {
         void (async () => {
           try {
-            clearWatchStateOnTransport();
-            await trackedUtxoStore.clearAll();
-            await options.transport.resetLocalState();
+            await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () => {
+                clearWatchStateOnTransport();
+                await trackedUtxoStore.clearAll();
+                await options.transport.resetLocalState();
+              },
+              "exclusive"
+            );
             if (!disposed) {
               dispatch({ type: "boot_requested" });
             }
@@ -629,12 +649,13 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               });
             }
           } catch (err) {
-            if (!disposed) {
-              dispatch({
-                type: "fatal_storage_detected",
-                fatalCode: classifyStorageError(err) ?? "corrupt_utxo_state",
-              });
+            if (disposed || handleVaultLockedIfNeeded(err)) {
+              return;
             }
+            dispatch({
+              type: "fatal_storage_detected",
+              fatalCode: classifyStorageError(err) ?? "corrupt_utxo_state",
+            });
           }
         })();
         return;
@@ -643,19 +664,21 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
       case "add_account": {
         void (async () => {
           try {
-            const added = await vault.addAccount(card.label);
-            const accounts = vault.getAccounts();
-            const utxoState = await trackedUtxoStore.getState(added.pkh);
-            await applyWatchStateToTransport(accounts);
-            if (!disposed) {
-              dispatch({
-                type: "account_added",
-                sessionEpoch: card.sessionEpoch,
-                accounts,
-                activeAccountIndex: added.index,
-                utxoState,
-              });
-            }
+            await withCrossSurfaceLock("nocket_vault_lock", async () => {
+              const added = await vault.addAccount(card.label);
+              const accounts = vault.getAccounts();
+              const utxoState = await trackedUtxoStore.getState(added.pkh);
+              await applyWatchStateToTransport(accounts);
+              if (!disposed) {
+                dispatch({
+                  type: "account_added",
+                  sessionEpoch: card.sessionEpoch,
+                  accounts,
+                  activeAccountIndex: added.index,
+                  utxoState,
+                });
+              }
+            });
           } catch (err) {
             if (disposed || handleVaultLockedIfNeeded(err)) {
               return;
@@ -678,89 +701,221 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
         return;
       }
 
+      case "persist_zero_hit_tip": {
+        void (async () => {
+          try {
+            const key = await trackedUtxoStore.getStorageKey(card.accountPkh);
+            await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () => {
+                await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
+                  await vault.withAccountLock(card.accountPkh, async () => {
+                    if (
+                      disposed ||
+                      state.phase !== "ready" ||
+                      state.sessionEpoch !== card.sessionEpoch ||
+                      !vault.isUnlocked()
+                    ) {
+                      return;
+                    }
+                    const active = selectActiveAccount(state);
+                    if (active.pkh !== card.accountPkh) {
+                      return;
+                    }
+                    // Read-modify-write against persisted storage so a concurrent surface's
+                    // reservation or higher-height reconciliation is never clobbered.
+                    const persisted = await trackedUtxoStore.getState(card.accountPkh);
+                    const advanced = reduceUtxo(persisted, {
+                      type: "advance_zero_hit",
+                      syncSnapshot: card.syncSnapshot,
+                      expectedProvenance: card.expectedProvenance,
+                      watchedFirstNames: card.watchedFirstNames,
+                    });
+                    if (!advanced.ok) {
+                      return;
+                    }
+                    await trackedUtxoStore.setState(card.accountPkh, advanced.state);
+                  });
+                });
+              },
+              "shared"
+            );
+          } catch (err) {
+            if (!disposed) {
+              handleVaultLockedIfNeeded(err);
+            }
+          }
+        })();
+        return;
+      }
+
       case "sync_active_account": {
         void (async () => {
           try {
             const key = await trackedUtxoStore.getStorageKey(card.accountPkh);
-            await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
-              await vault.withAccountLock(card.accountPkh, async () => {
-                if (
-                  disposed ||
-                  state.phase !== "ready" ||
-                  state.sessionEpoch !== card.sessionEpoch ||
-                  state.syncEpoch !== card.syncEpoch
-                ) {
-                  return;
-                }
-                const active = selectActiveAccount(state);
-                if (active.pkh !== card.accountPkh) {
-                  return;
-                }
-                const watched = [active.simpleFirstName, active.coinbaseFirstName];
-                const currentState = await trackedUtxoStore.getState(card.accountPkh);
-                const quorum = await options.transport.fetchQuorumNotesByFirstName(watched);
+            await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () => {
+                await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
+                  await vault.withAccountLock(card.accountPkh, async () => {
+                    if (
+                      disposed ||
+                      state.phase !== "ready" ||
+                      state.sessionEpoch !== card.sessionEpoch ||
+                      state.syncEpoch !== card.syncEpoch
+                    ) {
+                      return;
+                    }
+                    const active = selectActiveAccount(state);
+                    if (active.pkh !== card.accountPkh) {
+                      return;
+                    }
 
-                if (
-                  disposed ||
-                  state.phase !== "ready" ||
-                  state.sessionEpoch !== card.sessionEpoch ||
-                  state.syncEpoch !== card.syncEpoch ||
-                  selectProvenance(state.settings) !== card.provenance
-                ) {
-                  return;
-                }
+                    // Gate reconciliation on PoW-verified tip parity BEFORE calling RPC.
+                    const preSnap = options.transport.getSyncSnapshot();
+                    if (
+                      preSnap.state !== "verified" ||
+                      preSnap.error !== null ||
+                      preSnap.tipHeight === null ||
+                      preSnap.tipBlockId === null
+                    ) {
+                      dispatch({
+                        type: "quorum_sync_completed",
+                        sessionEpoch: card.sessionEpoch,
+                        syncEpoch: card.syncEpoch,
+                        accountPkh: card.accountPkh,
+                        provenance: card.provenance,
+                        result: { ok: false, code: "height_skew" },
+                      });
+                      return;
+                    }
 
-                if (!quorum.ok) {
-                  dispatch({
-                    type: "quorum_sync_completed",
-                    sessionEpoch: card.sessionEpoch,
-                    syncEpoch: card.syncEpoch,
-                    accountPkh: card.accountPkh,
-                    provenance: card.provenance,
-                    result: { ok: false, code: quorum.code },
+                    const watched = [active.simpleFirstName, active.coinbaseFirstName];
+                    const currentState = await trackedUtxoStore.getState(card.accountPkh);
+                    const quorum = await options.transport.fetchQuorumNotesByFirstName(watched);
+
+                    if (
+                      disposed ||
+                      state.phase !== "ready" ||
+                      state.sessionEpoch !== card.sessionEpoch ||
+                      state.syncEpoch !== card.syncEpoch ||
+                      selectProvenance(state.settings) !== card.provenance
+                    ) {
+                      return;
+                    }
+
+                    if (!quorum.ok) {
+                      dispatch({
+                        type: "quorum_sync_completed",
+                        sessionEpoch: card.sessionEpoch,
+                        syncEpoch: card.syncEpoch,
+                        accountPkh: card.accountPkh,
+                        provenance: card.provenance,
+                        result: { ok: false, code: quorum.code },
+                      });
+                      return;
+                    }
+
+                    // Re-verify PoW tip parity AFTER RPC fetch before reconciling or persisting.
+                    const postSnap = options.transport.getSyncSnapshot();
+                    if (
+                      postSnap.state !== "verified" ||
+                      postSnap.error !== null ||
+                      postSnap.tipHeight === null ||
+                      postSnap.tipBlockId === null ||
+                      quorum.height !== postSnap.tipHeight ||
+                      quorum.blockId !== postSnap.tipBlockId
+                    ) {
+                      dispatch({
+                        type: "quorum_sync_completed",
+                        sessionEpoch: card.sessionEpoch,
+                        syncEpoch: card.syncEpoch,
+                        accountPkh: card.accountPkh,
+                        provenance: card.provenance,
+                        result: { ok: false, code: "height_skew" },
+                      });
+                      return;
+                    }
+
+                    const invalidated = reduceUtxo(currentState, {
+                      type: "invalidate_provenance",
+                      expectedProvenance: card.provenance,
+                    });
+                    const baseState = invalidated.ok ? invalidated.state : currentState;
+
+                    // Resolve active reservations with missing inputs via quorum `checkTransactionAccepted`.
+                    const txAcceptedByTxId = new Map<string, boolean>();
+                    if (baseState.reservations.size > 0) {
+                      const quorumNoteIds = new Set<string>();
+                      for (const list of quorum.notesByFirstName.values()) {
+                        for (const n of list) {
+                          quorumNoteIds.add(n.noteId);
+                        }
+                      }
+                      for (const [txId, res] of baseState.reservations.entries()) {
+                        const anyAbsent = res.inputNoteIds.some((id) => !quorumNoteIds.has(id));
+                        if (!anyAbsent) {
+                          continue;
+                        }
+                        try {
+                          const acceptedRes = await options.transport.checkTransactionAccepted(txId);
+                          if (acceptedRes.ok) {
+                            txAcceptedByTxId.set(txId, acceptedRes.accepted);
+                          }
+                        } catch {
+                          // Leave unresolved -> kernel fails closed keeping reservation in_flight.
+                        }
+                      }
+                    }
+
+                    if (
+                      disposed ||
+                      state.phase !== "ready" ||
+                      state.sessionEpoch !== card.sessionEpoch ||
+                      state.syncEpoch !== card.syncEpoch ||
+                      selectProvenance(state.settings) !== card.provenance
+                    ) {
+                      return;
+                    }
+
+                    const reduced = reduceUtxo(baseState, {
+                      type: "reconcile",
+                      quorum,
+                      expectedProvenance: card.provenance,
+                      watchedFirstNames: watched,
+                      nowMs: now(),
+                      verifiedTip: { height: postSnap.tipHeight, blockId: postSnap.tipBlockId },
+                      txAcceptedByTxId,
+                    });
+
+                    if (!reduced.ok) {
+                      dispatch({
+                        type: "quorum_sync_completed",
+                        sessionEpoch: card.sessionEpoch,
+                        syncEpoch: card.syncEpoch,
+                        accountPkh: card.accountPkh,
+                        provenance: card.provenance,
+                        result: { ok: false, code: "network_error" },
+                      });
+                      return;
+                    }
+
+                    await trackedUtxoStore.setState(card.accountPkh, reduced.state);
+                    if (!disposed) {
+                      dispatch({
+                        type: "quorum_sync_completed",
+                        sessionEpoch: card.sessionEpoch,
+                        syncEpoch: card.syncEpoch,
+                        accountPkh: card.accountPkh,
+                        provenance: card.provenance,
+                        result: { ok: true, utxoState: reduced.state },
+                      });
+                    }
                   });
-                  return;
-                }
-
-                const invalidated = reduceUtxo(currentState, {
-                  type: "invalidate_provenance",
-                  expectedProvenance: card.provenance,
                 });
-                const baseState = invalidated.ok ? invalidated.state : currentState;
-
-                const reduced = reduceUtxo(baseState, {
-                  type: "reconcile",
-                  quorum,
-                  expectedProvenance: card.provenance,
-                  watchedFirstNames: watched,
-                  nowMs: now(),
-                });
-
-                if (!reduced.ok) {
-                  dispatch({
-                    type: "quorum_sync_completed",
-                    sessionEpoch: card.sessionEpoch,
-                    syncEpoch: card.syncEpoch,
-                    accountPkh: card.accountPkh,
-                    provenance: card.provenance,
-                    result: { ok: false, code: "network_error" },
-                  });
-                  return;
-                }
-
-                await trackedUtxoStore.setState(card.accountPkh, reduced.state);
-                if (!disposed) {
-                  dispatch({
-                    type: "quorum_sync_completed",
-                    sessionEpoch: card.sessionEpoch,
-                    syncEpoch: card.syncEpoch,
-                    accountPkh: card.accountPkh,
-                    provenance: card.provenance,
-                    result: { ok: true, utxoState: reduced.state },
-                  });
-                }
-              });
-            });
+              },
+              "shared"
+            );
           } catch (err) {
             if (disposed || handleVaultLockedIfNeeded(err)) {
               return;
@@ -865,44 +1020,50 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
           const reviewed = card.reviewed;
           try {
             const key = await trackedUtxoStore.getStorageKey(reviewed.accountPkh);
-            const result = await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
-              // Verify persisted state still matches the exact reviewed snapshot before calling executeSend.
-              const persisted = await trackedUtxoStore.getState(reviewed.accountPkh);
-              const tipHeight = extractVerifiedTipHeight(options.transport.getSyncSnapshot());
-              const currentBalances = computeAccountBalances(
-                persisted,
-                tipHeight,
-                card.settings.coinbaseTimelockBlocks
-              );
-              const currentAvailableIds = currentBalances.availableNotes.map((n) => n.noteId);
-              if (
-                persisted.provenance !== reviewed.provenance ||
-                persisted.lastReconciledHeight !== reviewed.reconciledHeight ||
-                persisted.lastReconciledBlockId !== reviewed.reconciledBlockId ||
-                !sameStringArray(currentAvailableIds, reviewed.availableNoteIds)
-              ) {
-                return {
-                  ok: false as const,
-                  code: "intent_mismatch" as const,
-                  detail: "Account UTXO state changed since review",
-                  utxoState: persisted,
-                };
-              }
+            const result = await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () =>
+                withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
+                  // Verify persisted state still matches the exact reviewed snapshot before calling executeSend.
+                  const persisted = await trackedUtxoStore.getState(reviewed.accountPkh);
+                  const tipHeight = extractVerifiedTipHeight(options.transport.getSyncSnapshot());
+                  const currentBalances = computeAccountBalances(
+                    persisted,
+                    tipHeight,
+                    card.settings.coinbaseTimelockBlocks
+                  );
+                  const currentAvailableIds = currentBalances.availableNotes.map((n) => n.noteId);
+                  if (
+                    persisted.provenance !== reviewed.provenance ||
+                    persisted.lastReconciledHeight !== reviewed.reconciledHeight ||
+                    persisted.lastReconciledBlockId !== reviewed.reconciledBlockId ||
+                    !sameStringArray(currentAvailableIds, reviewed.availableNoteIds)
+                  ) {
+                    return {
+                      ok: false as const,
+                      code: "intent_mismatch" as const,
+                      detail: "Account UTXO state changed since review",
+                      utxoState: persisted,
+                    };
+                  }
 
-              return executeSend({
-                vault,
-                wasmApi: options.wasmApi,
-                transport: options.transport,
-                utxoStore: trackedUtxoStore,
-                settings: card.settings,
-                accountIndex: reviewed.accountIndex,
-                recipientPkh: reviewed.recipientPkh,
-                amountNicks: reviewed.sendMax ? undefined : reviewed.plan.amountNicks,
-                sendMax: reviewed.sendMax,
-                feeOverrideNicks: reviewed.feeOverrideNicks ?? undefined,
-                nowMs: now(),
-              });
-            });
+                  return executeSend({
+                    vault,
+                    wasmApi: options.wasmApi,
+                    transport: options.transport,
+                    utxoStore: trackedUtxoStore,
+                    settings: card.settings,
+                    accountIndex: reviewed.accountIndex,
+                    recipientPkh: reviewed.recipientPkh,
+                    amountNicks: reviewed.sendMax ? undefined : reviewed.plan.amountNicks,
+                    sendMax: reviewed.sendMax,
+                    feeOverrideNicks: reviewed.feeOverrideNicks ?? undefined,
+                    nowMs: now(),
+                    expectedPlan: reviewed.plan,
+                  });
+                }),
+              "shared"
+            );
 
             if (!disposed) {
               if (!result.ok && result.code === "vault_error" && !vault.isUnlocked()) {
@@ -987,49 +1148,85 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
           }
           try {
             const key = await trackedUtxoStore.getStorageKey(card.activeAccountPkh);
-            await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
-              await vault.withAccountLock(card.activeAccountPkh, async () => {
-                // Verify unlocked BEFORE mutating persisted settings.
-                if (!vault.isUnlocked()) {
-                  clearWatchStateOnTransport();
-                  if (!disposed) {
-                    dispatch({ type: "vault_locked" });
-                  }
-                  return;
-                }
-                vault.applySettings(validated.settings);
-                const accounts = vault.getAccounts();
-                await trackedSettingsStorage.setSettings(validated.settings);
-                const watch = buildAccountWatchState(accounts);
-                if (isConfigurableTransport(options.transport)) {
-                  await options.transport.configureTransport(validated.settings, watch);
-                } else {
-                  await options.transport.setWatchlist(watch.firstNames);
-                }
-                const nextProvenance = computeNetworkProvenance(validated.settings);
-                const currentUtxo = await trackedUtxoStore.getState(card.activeAccountPkh);
-                let nextUtxo = currentUtxo;
-                if (currentUtxo.provenance !== nextProvenance) {
-                  const inv = reduceUtxo(currentUtxo, {
-                    type: "invalidate_provenance",
-                    expectedProvenance: nextProvenance,
+            await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () => {
+                await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
+                  await vault.withAccountLock(card.activeAccountPkh, async () => {
+                    // Verify unlocked BEFORE mutating persisted settings.
+                    if (!vault.isUnlocked()) {
+                      clearWatchStateOnTransport();
+                      if (!disposed) {
+                        dispatch({ type: "vault_locked" });
+                      }
+                      return;
+                    }
+                    const prevSettings =
+                      state.phase === "ready" ? state.settings : DEFAULT_WALLET_SETTINGS;
+                    const prevAccounts = vault.getAccounts();
+                    const prevWatch = buildAccountWatchState(prevAccounts);
+
+                    vault.applySettings(validated.settings);
+                    const accounts = vault.getAccounts();
+                    const watch = buildAccountWatchState(accounts);
+                    // Validate & configure transport BEFORE persisting settings to storage;
+                    // roll back vault settings if transport rejects the configuration.
+                    try {
+                      if (isConfigurableTransport(options.transport)) {
+                        await options.transport.configureTransport(validated.settings, watch);
+                      } else {
+                        await options.transport.setWatchlist(watch.firstNames);
+                      }
+                    } catch (err) {
+                      try {
+                        vault.applySettings(prevSettings);
+                      } catch {
+                        // Best-effort rollback if vault locked concurrently.
+                      }
+                      throw err;
+                    }
+                    try {
+                      await trackedSettingsStorage.setSettings(validated.settings);
+                    } catch (err) {
+                      try {
+                        vault.applySettings(prevSettings);
+                        if (isConfigurableTransport(options.transport)) {
+                          await options.transport.configureTransport(prevSettings, prevWatch);
+                        } else {
+                          await options.transport.setWatchlist(prevWatch.firstNames);
+                        }
+                      } catch {
+                        // Best-effort rollback before propagating storage error.
+                      }
+                      throw err;
+                    }
+                    const nextProvenance = computeNetworkProvenance(validated.settings);
+                    const currentUtxo = await trackedUtxoStore.getState(card.activeAccountPkh);
+                    let nextUtxo = currentUtxo;
+                    if (currentUtxo.provenance !== nextProvenance) {
+                      const inv = reduceUtxo(currentUtxo, {
+                        type: "invalidate_provenance",
+                        expectedProvenance: nextProvenance,
+                      });
+                      if (inv.ok) {
+                        nextUtxo = inv.state;
+                        await trackedUtxoStore.setState(card.activeAccountPkh, nextUtxo);
+                      }
+                    }
+                    if (!disposed) {
+                      dispatch({
+                        type: "settings_saved",
+                        sessionEpoch: card.sessionEpoch,
+                        settings: validated.settings,
+                        accounts,
+                        utxoState: nextUtxo,
+                      });
+                    }
                   });
-                  if (inv.ok) {
-                    nextUtxo = inv.state;
-                    await trackedUtxoStore.setState(card.activeAccountPkh, nextUtxo);
-                  }
-                }
-                if (!disposed) {
-                  dispatch({
-                    type: "settings_saved",
-                    sessionEpoch: card.sessionEpoch,
-                    settings: validated.settings,
-                    accounts,
-                    utxoState: nextUtxo,
-                  });
-                }
-              });
-            });
+                });
+              },
+              "shared"
+            );
           } catch (err) {
             if (disposed || handleVaultLockedIfNeeded(err)) {
               return;
@@ -1053,12 +1250,18 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
         void (async () => {
           try {
             const key = await trackedUtxoStore.getStorageKey(card.activeAccountPkh);
-            await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
-              await vault.withAccountLock(card.activeAccountPkh, async () => {
-                await options.transport.resetLocalState();
-                await trackedUtxoStore.clearAll();
-              });
-            });
+            await withCrossSurfaceLock(
+              "nocket_utxo_reset_lock",
+              async () => {
+                await withCrossSurfaceLock(`nocket_utxo_lock:${key}`, async () => {
+                  await vault.withAccountLock(card.activeAccountPkh, async () => {
+                    await options.transport.resetLocalState();
+                    await trackedUtxoStore.clearAll();
+                  });
+                });
+              },
+              "exclusive"
+            );
             if (!disposed) {
               dispatch({
                 type: "verifier_reset_completed",
@@ -1192,21 +1395,29 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
                 }
                 const accounts = vault.getAccounts();
                 const watch = buildAccountWatchState(accounts);
-                if (isConfigurableTransport(options.transport)) {
-                  await options.transport.configureTransport(nextSettings, watch);
-                } else {
-                  await options.transport.setWatchlist(watch.firstNames);
+                try {
+                  if (isConfigurableTransport(options.transport)) {
+                    await options.transport.configureTransport(nextSettings, watch);
+                  } else {
+                    await options.transport.setWatchlist(watch.firstNames);
+                  }
+                } catch {
+                  // Transport configure errors emit a sanitized error snapshot; never misclassify as corrupt_settings.
+                }
+                if (disposed || state.phase !== "ready" || !vault.isUnlocked()) {
+                  return;
                 }
                 const active = selectActiveAccount(state);
                 const utxoState = await trackedUtxoStore.getState(active.pkh);
-                if (!disposed) {
-                  dispatch({
-                    type: "external_settings_reloaded",
-                    settings: nextSettings,
-                    accounts,
-                    utxoState,
-                  });
+                if (disposed || state.phase !== "ready" || !vault.isUnlocked()) {
+                  return;
                 }
+                dispatch({
+                  type: "external_settings_reloaded",
+                  settings: nextSettings,
+                  accounts,
+                  utxoState,
+                });
               } else {
                 if (isConfigurableTransport(options.transport)) {
                   try {
@@ -1253,12 +1464,13 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
               dispatch({ type: "external_utxo_reloaded", accountPkh: activePkh, utxoState });
             }
           } catch (err) {
-            if (!disposed) {
-              dispatch({
-                type: "fatal_storage_detected",
-                fatalCode: classifyStorageError(err) ?? "corrupt_utxo_state",
-              });
+            if (disposed || handleVaultLockedIfNeeded(err)) {
+              return;
             }
+            dispatch({
+              type: "fatal_storage_detected",
+              fatalCode: classifyStorageError(err) ?? "corrupt_utxo_state",
+            });
           }
         })();
       }
@@ -1294,6 +1506,8 @@ export function createWalletRuntime(options: WalletRuntimeOptions): WalletRuntim
     dispose: () => {
       const wasUnlocked = vault.isUnlocked();
       disposed = true;
+      options.utxoStore.setCacheKeyProvider?.(null);
+      options.utxoStore.setEnvelopeObserver?.(null);
       clearOnboardingTimer();
       unsubscribeTransport();
       for (const cleanup of cleanups) {

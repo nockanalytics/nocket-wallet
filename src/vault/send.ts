@@ -21,7 +21,13 @@ import {
   reduceUtxo,
   type AccountUtxoState,
 } from "../kernel/utxo";
-import { buildAndSignSend, estimateSend, type SignedSendTransaction } from "../tx/builder";
+import { isDefinitiveZeroAcceptBroadcast } from "../transport/config";
+import {
+  buildAndSignSend,
+  estimateSend,
+  type SignedSendTransaction,
+  type UnsignedSendPlan,
+} from "../tx/builder";
 import type { TxErrorCode, TxResult } from "../tx/conditions";
 import type { RawTxWireLimits } from "../tx/proto";
 import { getAvailableMatureNotes } from "../tx/selection";
@@ -47,6 +53,8 @@ export interface ExecuteSendParams {
   readonly feeOverrideNicks?: bigint;
   readonly nowMs: number;
   readonly txLimits?: RawTxWireLimits;
+  /** Optional WYSIWYS reviewed plan; when supplied, preflight & signed plan MUST match exactly. */
+  readonly expectedPlan?: UnsignedSendPlan;
 }
 
 export type ExecuteSendResult =
@@ -183,7 +191,14 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
     let currentState: AccountUtxoState;
     try {
       currentState = await params.utxoStore.getState(activeAccount.pkh);
-    } catch {
+    } catch (err) {
+      if (err instanceof VaultError && err.code === "vault_locked") {
+        return {
+          ok: false,
+          code: "vault_error",
+          detail: "Vault locked while reading account UTXO state",
+        };
+      }
       return {
         ok: false,
         code: "persistence_failed",
@@ -258,6 +273,23 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
       };
     }
 
+    const plan = preflight.value;
+    if (
+      params.expectedPlan !== undefined &&
+      (!sameStringArray(plan.inputNoteIds, params.expectedPlan.inputNoteIds) ||
+        plan.selectedTotalNicks !== params.expectedPlan.selectedTotalNicks ||
+        plan.amountNicks !== params.expectedPlan.amountNicks ||
+        plan.feeNicks !== params.expectedPlan.feeNicks ||
+        plan.changeNicks !== params.expectedPlan.changeNicks)
+    ) {
+      return {
+        ok: false,
+        code: "intent_mismatch",
+        detail: "Preflight send plan diverged from user-reviewed transaction snapshot",
+        utxoState: currentState,
+      };
+    }
+
     // Sign inside scoped signing-key callback (frees WASM keys & zeroes privateKeyBytes in finally).
     let signedRes: TxResult<SignedSendTransaction>;
     try {
@@ -285,8 +317,20 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
     }
     const signed = signedRes.value;
 
+    // Re-verify vault remained unlocked through signing and refresh auto-lock deadline
+    // before reserving and broadcasting.
+    try {
+      params.vault.touchActivity();
+    } catch {
+      return {
+        ok: false,
+        code: "vault_error",
+        detail: "Vault locked before transaction broadcast",
+        utxoState: currentState,
+      };
+    }
+
     // Verify signed transaction preserves exact preflighted intent (txId changes post-sign by design).
-    const plan = preflight.value;
     if (
       !sameStringArray(signed.inputNoteIds, plan.inputNoteIds) ||
       signed.selectedTotalNicks !== plan.selectedTotalNicks ||
@@ -327,7 +371,15 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
 
     try {
       await params.utxoStore.setState(activeAccount.pkh, reserved.state);
-    } catch {
+    } catch (err) {
+      if (err instanceof VaultError && err.code === "vault_locked") {
+        return {
+          ok: false,
+          code: "vault_error",
+          detail: "Vault locked before persisting UTXO reservation",
+          utxoState: currentState,
+        };
+      }
       return {
         ok: false,
         code: "persistence_failed",
@@ -360,8 +412,20 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
       };
     }
 
-    // Zero upstreams accepted -> safe to roll back reservation.
+    // Zero upstreams accepted -> ONLY safe to roll back when EVERY upstream returned a
+    // definitive pre-mempool rejection code; otherwise keep inputs in_flight (`broadcast_uncertain`).
     if (broadcast.acceptedCount === 0) {
+      if (!isDefinitiveZeroAcceptBroadcast(broadcast)) {
+        return {
+          ok: false,
+          code: "broadcast_uncertain",
+          detail:
+            "Zero upstreams accepted with non-definitive error(s); inputs kept in_flight until reconciliation",
+          txId: signed.txId,
+          broadcast,
+          utxoState: reserved.state,
+        };
+      }
       const rolled = reduceUtxo(reserved.state, {
         type: "rollback",
         txId: signed.txId,
@@ -380,7 +444,17 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
       }
       try {
         await params.utxoStore.setState(activeAccount.pkh, rolled.state);
-      } catch {
+      } catch (err) {
+        if (err instanceof VaultError && err.code === "vault_locked") {
+          return {
+            ok: false,
+            code: "vault_error",
+            detail: "Broadcast rejected (0 accepted) but vault locked before persisting rollback; inputs remain in_flight",
+            txId: signed.txId,
+            broadcast,
+            utxoState: reserved.state,
+          };
+        }
         return {
           ok: false,
           code: "persistence_failed",
@@ -418,7 +492,17 @@ export async function executeSend(params: ExecuteSendParams): Promise<ExecuteSen
 
     try {
       await params.utxoStore.setState(activeAccount.pkh, marked.state);
-    } catch {
+    } catch (err) {
+      if (err instanceof VaultError && err.code === "vault_locked") {
+        return {
+          ok: false,
+          code: "vault_error",
+          detail: "Transaction accepted by upstream(s) but vault locked before persisting broadcasted state",
+          txId: signed.txId,
+          broadcast,
+          utxoState: reserved.state,
+        };
+      }
       return {
         ok: false,
         code: "persistence_failed",

@@ -19,6 +19,7 @@ export function OnboardingScreen({
   const [word0, setWord0] = useState("");
   const [word1, setWord1] = useState("");
   const [word2, setWord2] = useState("");
+  const [importMnemonic, setImportMnemonic] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
@@ -27,6 +28,7 @@ export function OnboardingScreen({
     setWord0("");
     setWord1("");
     setWord2("");
+    setImportMnemonic("");
     setPassword("");
     setConfirmPassword("");
   }, [onboarding.step]);
@@ -42,6 +44,7 @@ export function OnboardingScreen({
     setWord0("");
     setWord1("");
     setWord2("");
+    setImportMnemonic("");
     setPassword("");
     setConfirmPassword("");
     dispatch({ type: "cancel_onboarding" });
@@ -60,12 +63,21 @@ export function OnboardingScreen({
     e.preventDefault();
     const submittedPassword = password;
     const submittedConfirm = confirmPassword;
+    const submittedImportMnemonic = onboarding.step === "import" ? importMnemonic : undefined;
+    const passwordFieldsValid =
+      submittedPassword.length >= MIN_PASSWORD_LENGTH &&
+      submittedPassword.length <= MAX_PASSWORD_LENGTH &&
+      submittedPassword === submittedConfirm;
     setPassword("");
     setConfirmPassword("");
+    if (onboarding.step === "import" && passwordFieldsValid) {
+      setImportMnemonic("");
+    }
     dispatch({
       type: "submit_onboarding_password",
       password: submittedPassword,
       confirmPassword: submittedConfirm,
+      ...(submittedImportMnemonic !== undefined ? { mnemonic: submittedImportMnemonic } : {}),
     });
   };
 
@@ -254,10 +266,8 @@ export function OnboardingScreen({
             <textarea
               rows={3}
               required
-              value={onboarding.mnemonic}
-              onChange={(ev) =>
-                dispatch({ type: "update_import_mnemonic", mnemonic: ev.target.value })
-              }
+              value={importMnemonic}
+              onChange={(ev) => setImportMnemonic(ev.target.value)}
               autoComplete="off"
               spellCheck={false}
               autoCorrect="off"

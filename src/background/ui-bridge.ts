@@ -28,6 +28,7 @@ import {
   isUiBridgeChannelEnvelope,
   moldUiBridgeRequest,
   UI_BRIDGE_CHANNEL_TAG,
+  UI_WATCH_PORT_NAME,
   type UiBridgeResponse,
   type UiBroadcastResponse,
   type UiSyncSnapshotEvent,
@@ -57,6 +58,13 @@ function broadcastErrResponse(
   return Object.freeze({ ok: false, outcome, error: errPayload(code) });
 }
 
+interface ViewWatchEntry {
+  readonly firstNames: readonly string[];
+  readonly lockKinds: ReadonlyMap<string, LockKind>;
+}
+
+const DEFAULT_VIEW_KEY = "__direct__";
+
 export class BackgroundUiBridge {
   private readonly transport: NocketPrivateChainTransport;
   private readonly settingsStorage: SettingsStorage;
@@ -66,6 +74,7 @@ export class BackgroundUiBridge {
   private controlQueue: Promise<void> = Promise.resolve();
   private hasConfigured = false;
   private activeLockKinds = new Map<string, LockKind>();
+  private readonly viewWatches = new Map<string, ViewWatchEntry>();
   private inFlightBroadcasts = 0;
   private destroyed = false;
 
@@ -122,7 +131,79 @@ export class BackgroundUiBridge {
     this.hasConfigured = true;
   }
 
-  async handleMessage(raw: unknown): Promise<UiBridgeResponse> {
+  private computeUnionWatchLocked(): {
+    readonly firstNames: readonly string[];
+    readonly lockKinds: Map<string, LockKind>;
+  } {
+    const firstNames: string[] = [];
+    const seen = new Set<string>();
+    const lockKinds = new Map<string, LockKind>();
+    for (const entry of this.viewWatches.values()) {
+      for (const [fn, kind] of entry.lockKinds.entries()) {
+        const existing = lockKinds.get(fn);
+        if (existing !== undefined && existing !== kind) {
+          throw new ProtocolMoldError("conflicting_lock_kind", "conflicting_lock_kind");
+        }
+        lockKinds.set(fn, kind);
+      }
+      for (const fn of entry.firstNames) {
+        if (!seen.has(fn)) {
+          seen.add(fn);
+          firstNames.push(fn);
+        }
+      }
+    }
+    firstNames.sort();
+    return { firstNames: Object.freeze(firstNames), lockKinds };
+  }
+
+  private updateViewWatchMap(
+    viewKey: string,
+    firstNames: readonly string[],
+    lockKinds: ReadonlyMap<string, LockKind>
+  ): void {
+    if (firstNames.length === 0 && lockKinds.size === 0) {
+      this.viewWatches.delete(viewKey);
+    } else {
+      this.viewWatches.set(viewKey, {
+        firstNames: Object.freeze([...firstNames]),
+        lockKinds: new Map<string, LockKind>(lockKinds),
+      });
+    }
+  }
+
+  /**
+   * Remove a disconnected UI view's watch contribution and recompute the union across any
+   * remaining unlocked UI views (only clears the transport watchlist when 0 unlocked views remain).
+   */
+  async removeViewWatchState(viewKey: string): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+    await this.runSerialized(async () => {
+      if (this.destroyed || !this.viewWatches.has(viewKey)) {
+        return;
+      }
+      const prevEntry = this.viewWatches.get(viewKey);
+      this.viewWatches.delete(viewKey);
+      if (!this.hasConfigured) {
+        return;
+      }
+      try {
+        const union = this.computeUnionWatchLocked();
+        await this.transport.setFirstNameLockKinds(union.lockKinds);
+        await this.transport.setWatchlist(union.firstNames);
+        this.activeLockKinds = union.lockKinds;
+      } catch (err) {
+        if (prevEntry !== undefined) {
+          this.viewWatches.set(viewKey, prevEntry);
+        }
+        throw err;
+      }
+    });
+  }
+
+  async handleMessage(raw: unknown, viewKey: string = DEFAULT_VIEW_KEY): Promise<UiBridgeResponse> {
     if (this.destroyed) {
       return errResponse("bridge_destroyed");
     }
@@ -142,14 +223,35 @@ export class BackgroundUiBridge {
             if (this.destroyed) {
               throw new ProtocolMoldError("bridge_destroyed", "bridge_destroyed");
             }
-            const nextWatch =
-              req.watch !== null
-                ? {
-                    lockKinds: new Map<string, LockKind>(req.watch.lockKinds),
-                    watchlist: req.watch.firstNames,
-                  }
-                : undefined;
-            const snap = await this.transport.configure(req.settings, nextWatch);
+            let nextWatch:
+              | {
+                  readonly lockKinds: Map<string, LockKind>;
+                  readonly watchlist: readonly string[];
+                }
+              | undefined;
+            const prevEntry = req.watch !== null ? this.viewWatches.get(viewKey) : undefined;
+            if (req.watch !== null) {
+              const incomingKinds = new Map<string, LockKind>(req.watch.lockKinds);
+              this.updateViewWatchMap(viewKey, req.watch.firstNames, incomingKinds);
+              const union = this.computeUnionWatchLocked();
+              nextWatch = {
+                lockKinds: union.lockKinds,
+                watchlist: union.firstNames,
+              };
+            }
+            let snap: SyncSnapshot;
+            try {
+              snap = await this.transport.configure(req.settings, nextWatch);
+            } catch (err) {
+              if (req.watch !== null) {
+                if (prevEntry === undefined) {
+                  this.viewWatches.delete(viewKey);
+                } else {
+                  this.viewWatches.set(viewKey, prevEntry);
+                }
+              }
+              throw err;
+            }
             this.hasConfigured = true;
             if (nextWatch !== undefined) {
               this.activeLockKinds = nextWatch.lockKinds;
@@ -162,10 +264,22 @@ export class BackgroundUiBridge {
         case "ui_set_watch_state": {
           await this.runSerialized(async () => {
             await this.ensureConfiguredLocked();
-            const nextMap = new Map<string, LockKind>(req.lockKinds);
-            await this.transport.setFirstNameLockKinds(nextMap);
-            await this.transport.setWatchlist(req.firstNames);
-            this.activeLockKinds = nextMap;
+            const incomingKinds = new Map<string, LockKind>(req.lockKinds);
+            const prevEntry = this.viewWatches.get(viewKey);
+            this.updateViewWatchMap(viewKey, req.firstNames, incomingKinds);
+            try {
+              const union = this.computeUnionWatchLocked();
+              await this.transport.setFirstNameLockKinds(union.lockKinds);
+              await this.transport.setWatchlist(union.firstNames);
+              this.activeLockKinds = union.lockKinds;
+            } catch (err) {
+              if (prevEntry === undefined) {
+                this.viewWatches.delete(viewKey);
+              } else {
+                this.viewWatches.set(viewKey, prevEntry);
+              }
+              throw err;
+            }
           });
           return Object.freeze({ ok: true });
         }
@@ -273,16 +387,20 @@ export class BackgroundUiBridge {
     this.destroyed = true;
     this.unsubscribeSync();
     this.activeLockKinds.clear();
+    this.viewWatches.clear();
   }
 }
 
 export interface AttachBackgroundUiBridgeOptions {
   readonly bridge: BackgroundUiBridge;
-  readonly runtime?: Pick<typeof chrome.runtime, "id" | "getURL" | "onMessage">;
+  readonly runtime?: Pick<typeof chrome.runtime, "id" | "getURL" | "onMessage"> & {
+    readonly onConnect?: typeof chrome.runtime.onConnect;
+  };
 }
 
 /**
- * Synchronously attach the authenticated Popup/Sidepanel `chrome.runtime.onMessage` listener.
+ * Synchronously attach the authenticated Popup/Sidepanel `chrome.runtime.onMessage`
+ * and `chrome.runtime.onConnect` listeners.
  */
 export function attachBackgroundUiBridgeListener(
   options: AttachBackgroundUiBridgeOptions
@@ -315,7 +433,12 @@ export function attachBackgroundUiBridgeListener(
       return false;
     }
 
-    void options.bridge.handleMessage(message).then(
+    const viewKey =
+      typeof sender.documentId === "string" && sender.documentId.length > 0
+        ? sender.documentId
+        : DEFAULT_VIEW_KEY;
+
+    void options.bridge.handleMessage(message, viewKey).then(
       (response) => {
         sendResponse(response);
       },
@@ -327,7 +450,46 @@ export function attachBackgroundUiBridgeListener(
   };
 
   runtime.onMessage.addListener(listener);
+
+  let connectListener: ((port: chrome.runtime.Port) => void) | null = null;
+  if (runtime.onConnect !== undefined) {
+    connectListener = (port: chrome.runtime.Port): void => {
+      if (port.name !== UI_WATCH_PORT_NAME) {
+        return;
+      }
+      const sender = port.sender;
+      if (
+        sender === undefined ||
+        !isAuthorizedUiSender(
+          sender,
+          expectedExtensionId,
+          expectedExtensionOrigin,
+          expectedPopupUrl,
+          expectedSidepanelUrl
+        )
+      ) {
+        try {
+          port.disconnect();
+        } catch {
+          // Ignore disconnect errors on already-closed ports.
+        }
+        return;
+      }
+      const viewKey =
+        typeof sender.documentId === "string" && sender.documentId.length > 0
+          ? sender.documentId
+          : DEFAULT_VIEW_KEY;
+      port.onDisconnect.addListener(() => {
+        void options.bridge.removeViewWatchState(viewKey).catch(() => undefined);
+      });
+    };
+    runtime.onConnect.addListener(connectListener);
+  }
+
   return () => {
     runtime.onMessage.removeListener(listener);
+    if (connectListener !== null && runtime.onConnect !== undefined) {
+      runtime.onConnect.removeListener(connectListener);
+    }
   };
 }

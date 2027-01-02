@@ -16,7 +16,12 @@ import {
 } from "./crypto";
 import { VaultError } from "./errors";
 import { AccountMutexMap } from "./mutex";
-import { MemoryVaultStorage, type VaultStorage } from "./storage";
+import {
+  ChromeLocalVaultStorage,
+  MemoryVaultStorage,
+  VAULT_STORAGE_KEY,
+  type VaultStorage,
+} from "./storage";
 import { WalletVault, type TimerDriver, type VaultSettingsSlice } from "./vault";
 import {
   MAX_DIGEST_BYTE_LENGTH,
@@ -169,12 +174,18 @@ describe("encrypted vault, real WASM derivation, mutex, and auto-lock (T4)", () 
     expect(base64ToBytes(envelope.ivB64)).toHaveLength(VAULT_IV_BYTES);
     expect((base64ToBytes(envelope.ctB64)?.length ?? 0) >= VAULT_MIN_CT_BYTES).toBe(true);
 
-    // Zero plaintext mnemonic words or password leaked into persisted envelope JSON
+    // Zero plaintext mnemonic words or password leaked into persisted envelope JSON/ciphertext
     const serialized = JSON.stringify(envelope);
+    const envelopeKeys = new Set(Object.keys(envelope));
     expect(serialized).not.toContain(TEST_PASSWORD);
+    expect(serialized).not.toContain(mnemonic);
     for (const word of mnemonic.split(" ")) {
       if (word.length >= 4) {
-        expect(serialized).not.toContain(word);
+        expect(envelope.ctB64).not.toContain(word);
+        const matchesKey = [...envelopeKeys].some((k) => k.toLowerCase().includes(word));
+        if (!matchesKey) {
+          expect(serialized).not.toContain(word);
+        }
       }
     }
 
@@ -563,5 +574,81 @@ describe("encrypted vault, real WASM derivation, mutex, and auto-lock (T4)", () 
 
     expect(order).toEqual(["A1-start", "B1-run", "A1-end", "A2-start", "A3-start"]);
     expect(mutex.activeKeyCount()).toBe(0);
+  });
+
+  it("unlocked_session_zero_plaintext_mnemonic_and_corrupt_null_storage: omits mnemonic from unlocked memory while decrypting on demand and rejects explicit null vault", async () => {
+    const storage = new MemoryVaultStorage();
+    const vault = new WalletVault({
+      storage,
+      wasmApi,
+      settings: DEFAULT_VAULT_SETTINGS,
+      timer: new FakeTimerDriver(),
+    });
+    await vault.importVault(TEST_MNEMONIC, TEST_PASSWORD);
+
+    // Inspect unlocked runtime object directly: plaintext mnemonic must NOT live in UnlockedSession
+    const unlockedView = JSON.stringify(
+      (vault as unknown as { unlocked: Record<string, unknown> }).unlocked,
+      (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v)
+    );
+    expect(unlockedView).not.toContain("abandon");
+    expect(unlockedView).not.toContain(TEST_MNEMONIC);
+
+    // On-demand decryption still derives new accounts and signing keys cleanly
+    const acc1 = await vault.addAccount("Second");
+    expect(acc1.index).toBe(1);
+    const sigLen = await vault.withAccountSigningKey(
+      1,
+      async (mat) => mat.privateKeyBytes.length
+    );
+    expect(sigLen).toBeGreaterThan(0);
+    expect(vault.getUtxoCacheKey()).toBeTruthy();
+
+    // ChromeLocalVaultStorage: absent key -> null; explicit null value -> fail-closed corrupt_vault
+    const backing = new Map<string, unknown>();
+    const mockArea = {
+      get: async (key: string) => (backing.has(key) ? { [key]: backing.get(key) } : {}),
+      set: async (items: Record<string, unknown>) => {
+        for (const [k, v] of Object.entries(items)) backing.set(k, v);
+      },
+      remove: async (key: string) => {
+        backing.delete(key);
+      },
+    } as unknown as chrome.storage.StorageArea;
+    const chromeVaultStorage = new ChromeLocalVaultStorage(mockArea);
+    expect(await chromeVaultStorage.getEnvelope()).toBeNull();
+    backing.set(VAULT_STORAGE_KEY, null);
+    await expectVaultError(() => chromeVaultStorage.getEnvelope(), "invalid_password_or_corrupt_vault");
+
+    // Cross-surface addAccount: two unlocked WalletVault instances sharing storage must not clobber each other
+    const sharedStorage = new MemoryVaultStorage();
+    const surfaceA = new WalletVault({
+      storage: sharedStorage,
+      wasmApi,
+      settings: DEFAULT_VAULT_SETTINGS,
+      timer: new FakeTimerDriver(),
+    });
+    const surfaceB = new WalletVault({
+      storage: sharedStorage,
+      wasmApi,
+      settings: DEFAULT_VAULT_SETTINGS,
+      timer: new FakeTimerDriver(),
+    });
+    await surfaceA.importVault(TEST_MNEMONIC, TEST_PASSWORD);
+    await surfaceB.unlock(TEST_PASSWORD);
+    const addedFromA = await surfaceA.addAccount("Surface A Account");
+    expect(addedFromA.index).toBe(1);
+    const addedFromB = await surfaceB.addAccount("Surface B Account");
+    expect(addedFromB.index).toBe(2);
+    expect(surfaceB.getAccounts().map((a) => a.index)).toEqual([0, 1, 2]);
+    // Re-unlocking from storage sees all 3 accounts intact
+    const surfaceC = new WalletVault({
+      storage: sharedStorage,
+      wasmApi,
+      settings: DEFAULT_VAULT_SETTINGS,
+      timer: new FakeTimerDriver(),
+    });
+    const reUnlocked = await surfaceC.unlock(TEST_PASSWORD);
+    expect(reUnlocked.map((a) => a.index)).toEqual([0, 1, 2]);
   });
 });

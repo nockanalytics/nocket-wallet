@@ -7,6 +7,7 @@ import {
   parseNockToNicksFloor,
   type ParsedFloorNicks,
 } from "../../kernel/nicks";
+import { isHighFee } from "../../tx/builder";
 import { parseCanonicalDigest, type IrisWasmApi } from "../../vault/wasm";
 import { IntegrityBanner } from "../components/IntegrityBanner";
 import { parseStrictDecimalBigInt } from "../storage";
@@ -23,6 +24,7 @@ import {
 import {
   BROADCAST_ROLLBACK_NOTICE,
   BROADCAST_UNCERTAIN_NOTICE,
+  HIGH_FEE_WARNING_COPY,
   classifyIntegrityBanner,
   formatEstimateError,
   formatReviewInvalidation,
@@ -152,7 +154,23 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
   const [customFeeEnabled, setCustomFeeEnabled] = useState(false);
   const [feeInput, setFeeInput] = useState("");
   const [feeUnit, setFeeUnit] = useState<FeeInputUnit>("nicks");
+  const [highFeeAcknowledged, setHighFeeAcknowledged] = useState(false);
   const [copiedTxId, setCopiedTxId] = useState(false);
+
+  const reviewedSnapshot =
+    state.sendSession.step === "review" ? state.sendSession.reviewed : null;
+  const reviewRequiresHighFeeAck =
+    reviewedSnapshot !== null &&
+    isHighFee(
+      reviewedSnapshot.plan.feeNicks,
+      reviewedSnapshot.plan.minimumFeeNicks,
+      reviewedSnapshot.plan.amountNicks
+    );
+
+  // Reset high-fee confirmation whenever the reviewed snapshot changes or leaves review.
+  useEffect(() => {
+    setHighFeeAcknowledged(false);
+  }, [reviewedSnapshot]);
 
   const parsed = useMemo(
     () =>
@@ -256,6 +274,7 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
       <IntegrityBanner
         banner={banner}
         disableReset={state.sendInFlight}
+        pendingReservations={state.utxoState.reservations.size}
         onResetVerifier={() => dispatch({ type: "reset_verifier_requested" })}
       />
 
@@ -409,8 +428,14 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
                   />
                   <select
                     aria-label="Custom fee unit"
+                    data-testid="send-fee-unit-select"
                     value={feeUnit}
-                    onChange={(ev) => setFeeUnit(ev.target.value as FeeInputUnit)}
+                    onChange={(ev) => {
+                      clearInvalidationNotice();
+                      setFeeUnit(ev.target.value as FeeInputUnit);
+                      // Clear raw fee input on unit switch so a nicks integer never becomes NOCK (65,536x burn).
+                      setFeeInput("");
+                    }}
                     className="rounded-lg border border-neutral-700 bg-neutral-950 px-2 py-1.5 text-xs text-neutral-200"
                   >
                     <option value="nicks">nicks</option>
@@ -547,6 +572,26 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
             </div>
           </div>
 
+          {reviewRequiresHighFeeAck ? (
+            <div
+              role="alert"
+              data-testid="high-fee-warning"
+              className="space-y-2 rounded-lg border border-amber-700 bg-amber-950/70 p-2.5 text-xs text-amber-100"
+            >
+              <p className="leading-relaxed">{HIGH_FEE_WARNING_COPY}</p>
+              <label className="flex items-start gap-2 font-medium text-amber-200">
+                <input
+                  type="checkbox"
+                  data-testid="confirm-high-fee-checkbox"
+                  checked={highFeeAcknowledged}
+                  onChange={(ev) => setHighFeeAcknowledged(ev.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>I understand and want to pay this unusually high fee.</span>
+              </label>
+            </div>
+          ) : null}
+
           <div className="flex gap-2">
             <button
               type="button"
@@ -563,7 +608,8 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
                 !canSend ||
                 state.sendSession.isSubmitting ||
                 state.sendInFlight ||
-                state.isSyncingNotes
+                state.isSyncingNotes ||
+                (reviewRequiresHighFeeAck && !highFeeAcknowledged)
               }
               onClick={() => dispatch({ type: "confirm_send" })}
               className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-neutral-800 disabled:text-neutral-500"
@@ -685,7 +731,7 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
             </div>
           ) : null}
 
-          {state.sendSession.result.ok ? (
+          {state.sendSession.result.txId !== undefined ? (
             <div className="rounded-lg border border-neutral-800 bg-neutral-900 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-neutral-300">
@@ -707,7 +753,10 @@ export function SendScreen({ state, wasmApi, dispatch }: SendScreenProps) {
                   data-testid="check-tx-accepted-button"
                   disabled={state.sendSession.txAccepted.status === "checking"}
                   onClick={() => {
-                    if (state.sendSession.step === "result" && state.sendSession.result.ok) {
+                    if (
+                      state.sendSession.step === "result" &&
+                      state.sendSession.result.txId !== undefined
+                    ) {
                       dispatch({
                         type: "check_tx_accepted",
                         txId: state.sendSession.result.txId,

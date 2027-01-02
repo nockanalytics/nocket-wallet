@@ -74,32 +74,63 @@ describe("MV3 sender authentication gates (SEC-01)", () => {
   });
 
   it("authenticates only the exact Offscreen Document without sender.tab in background/transport.ts", () => {
+    const extOrigin = `chrome-extension://${EXT_ID}`;
+    expect(
+      isAuthorizedOffscreenSender(
+        { id: EXT_ID, origin: extOrigin, url: OFFSCREEN_URL } as chrome.runtime.MessageSender,
+        EXT_ID,
+        OFFSCREEN_URL
+      )
+    ).toBe(true);
+    expect(
+      isAuthorizedOffscreenSender(
+        { id: EXT_ID, origin: extOrigin, url: OFFSCREEN_URL, frameId: 0 } as chrome.runtime.MessageSender,
+        EXT_ID,
+        OFFSCREEN_URL
+      )
+    ).toBe(true);
+
+    // Missing/foreign origin or non-zero frameId MUST be rejected!
     expect(
       isAuthorizedOffscreenSender(
         { id: EXT_ID, url: OFFSCREEN_URL } as chrome.runtime.MessageSender,
         EXT_ID,
         OFFSCREEN_URL
       )
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      isAuthorizedOffscreenSender(
+        { id: EXT_ID, origin: "null", url: OFFSCREEN_URL } as chrome.runtime.MessageSender,
+        EXT_ID,
+        OFFSCREEN_URL
+      )
+    ).toBe(false);
+    expect(
+      isAuthorizedOffscreenSender(
+        { id: EXT_ID, origin: extOrigin, url: OFFSCREEN_URL, frameId: 1 } as chrome.runtime.MessageSender,
+        EXT_ID,
+        OFFSCREEN_URL
+      )
+    ).toBe(false);
 
     // Tab opened to chrome-extension://<id>/offscreen.html MUST be rejected!
     expect(
       isAuthorizedOffscreenSender(
-        { id: EXT_ID, url: OFFSCREEN_URL, tab: { id: 9 } as chrome.tabs.Tab },
+        { id: EXT_ID, origin: extOrigin, url: OFFSCREEN_URL, tab: { id: 9 } as chrome.tabs.Tab },
         EXT_ID,
         OFFSCREEN_URL
       )
     ).toBe(false);
     expect(
       isAuthorizedOffscreenSender(
-        { id: EXT_ID, url: `chrome-extension://${EXT_ID}/index.html` },
+        { id: EXT_ID, origin: extOrigin, url: `chrome-extension://${EXT_ID}/index.html` },
         EXT_ID,
         OFFSCREEN_URL
       )
     ).toBe(false);
     expect(
       isAuthorizedOffscreenSender(
-        { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", url: OFFSCREEN_URL },
+        { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", origin: extOrigin, url: OFFSCREEN_URL },
         EXT_ID,
         OFFSCREEN_URL
       )
@@ -303,7 +334,11 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
 
     // Genuine push from Offscreen Document updates cached snapshot & notifies subscriber
     for (const l of pushListeners) {
-      l(spoofedEvent, { id: EXT_ID, url: OFFSCREEN_URL } as chrome.runtime.MessageSender);
+      l(spoofedEvent, {
+        id: EXT_ID,
+        origin: `chrome-extension://${EXT_ID}`,
+        url: OFFSCREEN_URL,
+      } as chrome.runtime.MessageSender);
     }
     expect(sub).toHaveBeenCalledTimes(1);
     expect(transport.getSyncSnapshot().state).toBe("tamper_detected");
@@ -441,7 +476,7 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
       async sendMessage(req) {
         if (req.type === "configure") {
           observedOrigins.push(req.config.mirrorOrigin);
-          if (req.config.mirrorOrigin === "http://localhost:8080") {
+          if (req.config.mirrorOrigin === "http://127.0.0.1:8080") {
             return {
               ok: false,
               error: { code: "invalid_mirror_origin", detail: "invalid_mirror_origin" },
@@ -463,7 +498,7 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
 
     const badSettings: WalletSettings = {
       ...DEFAULT_WALLET_SETTINGS,
-      mirrorOrigin: "http://localhost:8080",
+      mirrorOrigin: "http://127.0.0.1:8080",
       rpcEndpoints: [{ origin: "https://grpc.nockanalytics.com", label: "NA", enabled: true }],
       requiredK: 1,
     };
@@ -481,7 +516,7 @@ describe("createOffscreenPrivateChainTransport production path, sessionSalt, wir
     expect(rBad.status).toBe("rejected");
     expect(rGood.status).toBe("fulfilled");
     expect(observedOrigins).toEqual([
-      "http://localhost:8080",
+      "http://127.0.0.1:8080",
       "https://snapshots.nockanalytics.com",
     ]);
     // Good configuration remained committed and usable!

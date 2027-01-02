@@ -26,6 +26,10 @@ import {
   type ReservationRecord,
   type TrackedNote,
 } from "../kernel/utxo";
+import {
+  decryptUtxoCachePayload,
+  encryptUtxoCachePayload,
+} from "../vault/crypto";
 import type { UtxoStateStore } from "../vault/send";
 
 export const SETTINGS_STORAGE_KEY = "nocket_wallet_settings_v1";
@@ -63,6 +67,14 @@ export interface SettingsStorage {
 export interface PersistentUtxoStateStore extends UtxoStateStore {
   clearAll(): Promise<void>;
   getStorageKey(accountPkh: string): Promise<string>;
+  /**
+   * Optional AES-256-GCM cache-key provider derived from the unlocked vault session.
+   * When bound, all UTXO state payloads are encrypted at rest (`version: 2`) and
+   * plaintext/tampered entries fail closed with `UtxoStorageError("corrupt_utxo_state")`.
+   */
+  setCacheKeyProvider?(provider: (() => CryptoKey) | null): void;
+  /** Optional observer notified with the exact raw stored envelope immediately before write. */
+  setEnvelopeObserver?(observer: ((key: string, rawEnvelope: unknown) => void) | null): void;
 }
 
 const STRICT_DECIMAL_RE = /^\d+$/;
@@ -792,10 +804,52 @@ function parseUtxoEnvelope(raw: unknown, expectedAccountPkh: string): AccountUtx
   });
 }
 
+async function decodeStoredUtxoEnvelope(
+  rawStored: unknown,
+  storageKey: string,
+  accountPkh: string,
+  cacheKeyProvider: (() => CryptoKey) | null
+): Promise<AccountUtxoState> {
+  if (cacheKeyProvider !== null) {
+    const cacheKey = cacheKeyProvider();
+    let plaintext: string;
+    try {
+      plaintext = await decryptUtxoCachePayload(cacheKey, storageKey, rawStored);
+    } catch {
+      throw new UtxoStorageError("corrupt_utxo_state", "Encrypted UTXO cache failed verification");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(plaintext);
+    } catch {
+      throw new UtxoStorageError("corrupt_utxo_state", "Decrypted UTXO cache JSON is malformed");
+    }
+    return parseUtxoEnvelope(parsed, accountPkh);
+  }
+  return parseUtxoEnvelope(rawStored, accountPkh);
+}
+
+async function encodeStoredUtxoEnvelope(
+  state: AccountUtxoState,
+  storageKey: string,
+  accountPkh: string,
+  cacheKeyProvider: (() => CryptoKey) | null
+): Promise<unknown> {
+  if (state.accountId !== accountPkh) {
+    throw new UtxoStorageError("corrupt_utxo_state", "Refusing to store mismatched accountId");
+  }
+  const plainEnvelope = serializeUtxoEnvelope(state);
+  return cacheKeyProvider !== null
+    ? encryptUtxoCachePayload(cacheKeyProvider(), storageKey, JSON.stringify(plainEnvelope))
+    : plainEnvelope;
+}
+
 export class ChromeLocalUtxoStateStore implements PersistentUtxoStateStore {
   private readonly area: chrome.storage.StorageArea;
+  private cacheKeyProvider: (() => CryptoKey) | null = null;
+  private envelopeObserver: ((key: string, rawEnvelope: unknown) => void) | null = null;
 
-  constructor(area?: chrome.storage.StorageArea) {
+  constructor(area?: chrome.storage.StorageArea, cacheKeyProvider?: () => CryptoKey) {
     if (area !== undefined) {
       this.area = area;
     } else if (typeof chrome !== "undefined" && chrome.storage?.local !== undefined) {
@@ -806,6 +860,15 @@ export class ChromeLocalUtxoStateStore implements PersistentUtxoStateStore {
         "chrome.storage.local is unavailable in this environment"
       );
     }
+    this.cacheKeyProvider = cacheKeyProvider ?? null;
+  }
+
+  setCacheKeyProvider(provider: (() => CryptoKey) | null): void {
+    this.cacheKeyProvider = provider;
+  }
+
+  setEnvelopeObserver(observer: ((key: string, rawEnvelope: unknown) => void) | null): void {
+    this.envelopeObserver = observer;
   }
 
   getStorageKey(accountPkh: string): Promise<string> {
@@ -818,16 +881,14 @@ export class ChromeLocalUtxoStateStore implements PersistentUtxoStateStore {
     if (!Object.prototype.hasOwnProperty.call(result, key) || result[key] === undefined) {
       return createEmptyAccountUtxoState(accountPkh, "");
     }
-    return parseUtxoEnvelope(result[key], accountPkh);
+    return decodeStoredUtxoEnvelope(result[key], key, accountPkh, this.cacheKeyProvider);
   }
 
   async setState(accountPkh: string, state: AccountUtxoState): Promise<void> {
-    if (state.accountId !== accountPkh) {
-      throw new UtxoStorageError("corrupt_utxo_state", "Refusing to store mismatched accountId");
-    }
     const key = await this.getStorageKey(accountPkh);
-    const envelope = serializeUtxoEnvelope(state);
-    await this.area.set({ [key]: envelope });
+    const toStore = await encodeStoredUtxoEnvelope(state, key, accountPkh, this.cacheKeyProvider);
+    this.envelopeObserver?.(key, toStore);
+    await this.area.set({ [key]: toStore });
   }
 
   async clearAll(): Promise<void> {
@@ -842,6 +903,20 @@ export class ChromeLocalUtxoStateStore implements PersistentUtxoStateStore {
 
 export class MemoryUtxoStateStore implements PersistentUtxoStateStore {
   private readonly store = new Map<string, string | null>();
+  private cacheKeyProvider: (() => CryptoKey) | null = null;
+  private envelopeObserver: ((key: string, rawEnvelope: unknown) => void) | null = null;
+
+  constructor(cacheKeyProvider?: () => CryptoKey) {
+    this.cacheKeyProvider = cacheKeyProvider ?? null;
+  }
+
+  setCacheKeyProvider(provider: (() => CryptoKey) | null): void {
+    this.cacheKeyProvider = provider;
+  }
+
+  setEnvelopeObserver(observer: ((key: string, rawEnvelope: unknown) => void) | null): void {
+    this.envelopeObserver = observer;
+  }
 
   getStorageKey(accountPkh: string): Promise<string> {
     return computeUtxoStorageKey(accountPkh);
@@ -856,21 +931,20 @@ export class MemoryUtxoStateStore implements PersistentUtxoStateStore {
     if (rawJson === undefined || rawJson === null) {
       throw new UtxoStorageError("corrupt_utxo_state", "Stored UTXO value is null");
     }
-    let parsed: unknown;
+    let parsedOuter: unknown;
     try {
-      parsed = JSON.parse(rawJson);
+      parsedOuter = JSON.parse(rawJson);
     } catch {
       throw new UtxoStorageError("corrupt_utxo_state", "Stored UTXO JSON is malformed");
     }
-    return parseUtxoEnvelope(parsed, accountPkh);
+    return decodeStoredUtxoEnvelope(parsedOuter, key, accountPkh, this.cacheKeyProvider);
   }
 
   async setState(accountPkh: string, state: AccountUtxoState): Promise<void> {
-    if (state.accountId !== accountPkh) {
-      throw new UtxoStorageError("corrupt_utxo_state", "Refusing to store mismatched accountId");
-    }
     const key = await this.getStorageKey(accountPkh);
-    this.store.set(key, JSON.stringify(serializeUtxoEnvelope(state)));
+    const toStore = await encodeStoredUtxoEnvelope(state, key, accountPkh, this.cacheKeyProvider);
+    this.envelopeObserver?.(key, toStore);
+    this.store.set(key, JSON.stringify(toStore));
   }
 
   async clearAll(): Promise<void> {
@@ -885,6 +959,12 @@ export class MemoryUtxoStateStore implements PersistentUtxoStateStore {
   async writeRawJsonForTest(accountPkh: string, json: string | null): Promise<void> {
     const key = await this.getStorageKey(accountPkh);
     this.store.set(key, json);
+  }
+
+  /** Test inspection helper returning raw persisted JSON string for an account key. */
+  async inspectRawJsonForTest(accountPkh: string): Promise<string | null | undefined> {
+    const key = await this.getStorageKey(accountPkh);
+    return this.store.get(key);
   }
 
   /** Test inspection helper returning stored keys count. */

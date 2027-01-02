@@ -4,6 +4,8 @@ import {
   MAX_AUTO_LOCK_MINUTES,
   MAX_COINBASE_TIMELOCK_BLOCKS,
   computeNetworkProvenance,
+  extractRegistrableDomain,
+  hasSharedOperatorSingleRpc,
   normalizeOrigin,
   validateSettings,
   type DecoyCount,
@@ -17,14 +19,15 @@ describe("settings & provenance kernel (T2)", () => {
       "https://grpc.nockanalytics.com"
     );
     expect(normalizeOrigin("  https://RPC.NOCKCHAIN.NET/  ")).toBe("https://rpc.nockchain.net");
-    expect(normalizeOrigin("http://localhost:8080/")).toBe("http://localhost:8080");
     expect(normalizeOrigin("http://127.0.0.1:5556")).toBe("http://127.0.0.1:5556");
     expect(normalizeOrigin("http://[::1]:5556")).toBe("http://[::1]:5556");
 
-    // Rejected origins
+    // Rejected origins (including http://localhost which can be hijacked via /etc/hosts or DNS rebinding)
     const invalidOrigins = [
       "",
       "   ",
+      "http://localhost:8080/",
+      "http://LOCALHOST:5556",
       "http://grpc.nockanalytics.com", // non-loopback HTTP
       "http://192.168.1.1:5556",
       "ftp://snapshots.nockanalytics.com",
@@ -45,6 +48,47 @@ describe("settings & provenance kernel (T2)", () => {
     for (const bad of invalidOrigins) {
       expect(normalizeOrigin(bad), `expected null for '${bad}'`).toBeNull();
     }
+  });
+
+  it("detects shared-operator eTLD+1 when mirrorOrigin and sole enabled RPC share operator (requiredK === 1)", () => {
+    expect(extractRegistrableDomain("https://snapshots.nockanalytics.com")).toBe(
+      "nockanalytics.com"
+    );
+    expect(extractRegistrableDomain("https://a.b.example.co.uk")).toBe("example.co.uk");
+    expect(extractRegistrableDomain("http://127.0.0.1:5556")).toBe("127.0.0.1");
+
+    // Default settings: snapshots.nockanalytics.com + sole enabled grpc.nockanalytics.com (k=1) -> true
+    expect(hasSharedOperatorSingleRpc(DEFAULT_WALLET_SETTINGS)).toBe(true);
+
+    // Distinct operator RPC with k=1 -> false
+    expect(
+      hasSharedOperatorSingleRpc({
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: [{ origin: "https://rpc.nockchain.net", label: "Nockchain", enabled: true }],
+        requiredK: 1,
+      })
+    ).toBe(false);
+
+    // 2-of-2 quorum with distinct operator -> false
+    expect(
+      hasSharedOperatorSingleRpc({
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: DEFAULT_WALLET_SETTINGS.rpcEndpoints.map((ep) => ({ ...ep, enabled: true })),
+        requiredK: 2,
+      })
+    ).toBe(false);
+
+    // 2-of-2 quorum where BOTH enabled RPCs share mirror operator -> true (no false sense of quorum!)
+    expect(
+      hasSharedOperatorSingleRpc({
+        ...DEFAULT_WALLET_SETTINGS,
+        rpcEndpoints: [
+          { origin: "https://grpc.nockanalytics.com", label: "NA 1", enabled: true },
+          { origin: "https://grpc2.nockanalytics.com", label: "NA 2", enabled: true },
+        ],
+        requiredK: 2,
+      })
+    ).toBe(true);
   });
 
   it("defaults fiatPriceEnabled to false and computes exact canonical provenance string", () => {

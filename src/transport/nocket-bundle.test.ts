@@ -198,6 +198,7 @@ describe("vendored public/nocket bundle integrity and MAINNET_DECOY_POOL verific
 
     const builtManifest = JSON.parse(fs.readFileSync(builtManifestPath, "utf-8")) as {
       readonly manifest_version: number;
+      readonly permissions?: readonly string[];
       readonly host_permissions?: readonly string[];
       readonly externally_connectable?: unknown;
       readonly web_accessible_resources?: unknown;
@@ -206,11 +207,12 @@ describe("vendored public/nocket bundle integrity and MAINNET_DECOY_POOL verific
     };
     expect(builtManifest.manifest_version).toBe(3);
     expect(builtManifest.background?.service_worker).toBe(EXPECTED_SERVICE_WORKER_PATH);
+    expect(builtManifest.permissions).toEqual(["storage", "sidePanel", "offscreen"]);
     expect(builtManifest.host_permissions).toEqual([]);
     expect(builtManifest.externally_connectable).toBeUndefined();
     expect(builtManifest.web_accessible_resources).toBeUndefined();
     expect(builtManifest.content_security_policy?.extension_pages).toBe(
-      "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'"
+      "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
     );
   });
 });

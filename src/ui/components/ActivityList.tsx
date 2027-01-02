@@ -4,6 +4,7 @@ import { formatActivityStatusLabel, truncateDigest } from "../view-model";
 
 export interface ActivityListProps {
   readonly activities: readonly ActivityEntry[];
+  readonly isVerified?: boolean;
 }
 
 function statusBadgeClass(status: ActivityEntry["status"]): string {
@@ -17,7 +18,7 @@ function statusBadgeClass(status: ActivityEntry["status"]): string {
   }
 }
 
-export function ActivityList({ activities }: ActivityListProps) {
+export function ActivityList({ activities, isVerified = true }: ActivityListProps) {
   if (activities.length === 0) {
     return (
       <section aria-label="Local Activity" className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-3">
@@ -31,9 +32,19 @@ export function ActivityList({ activities }: ActivityListProps) {
 
   return (
     <section aria-label="Local Activity" className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-3">
-      <h2 className="text-xs font-semibold uppercase tracking-wide text-neutral-400">
-        Local Activity
-      </h2>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-neutral-400">
+          Local Activity
+        </h2>
+        {!isVerified ? (
+          <span
+            data-testid="activity-unverified-badge"
+            className="rounded border border-amber-800/80 bg-amber-950/70 px-1.5 py-0.5 text-[10px] font-medium text-amber-200"
+          >
+            Unverified
+          </span>
+        ) : null}
+      </div>
       <ul className="mt-2 divide-y divide-neutral-800">
         {activities.map((entry) => {
           const sign = entry.direction === "incoming" ? "+" : "-";
@@ -41,6 +52,8 @@ export function ActivityList({ activities }: ActivityListProps) {
             maxDecimals: 6,
             useGrouping: true,
           });
+          const showUnverifiedIncoming =
+            !isVerified && entry.direction === "incoming" && entry.status === "confirmed";
           return (
             <li key={entry.id} className="py-2 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -54,9 +67,13 @@ export function ActivityList({ activities }: ActivityListProps) {
                     </span>
                   ) : null}
                   <span
-                    className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass(entry.status)}`}
+                    className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                      showUnverifiedIncoming
+                        ? "border-amber-800/70 bg-amber-950/80 text-amber-300"
+                        : statusBadgeClass(entry.status)
+                    }`}
                   >
-                    {formatActivityStatusLabel(entry)}
+                    {showUnverifiedIncoming ? "Unverified" : formatActivityStatusLabel(entry)}
                   </span>
                 </div>
                 <span className="font-mono font-medium text-neutral-100">

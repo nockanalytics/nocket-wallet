@@ -10,7 +10,8 @@ import {
   ensureIrisWasm,
   type IrisWasmApi,
 } from "../vault/wasm";
-import { buildAndSignSend, estimateSend } from "./builder";
+import { NICKS_PER_NOCK } from "../kernel/nicks";
+import { buildAndSignSend, estimateSend, isHighFee } from "./builder";
 
 const TEST_MNEMONIC =
   "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -405,5 +406,14 @@ describe("unified SpendBuilder transaction builder & signer (T3)", () => {
       coinbaseTimelockBlocks: 100n,
     });
     expect(unknownLock).toMatchObject({ ok: false, code: "unknown_lock_root" });
+  });
+
+  it("isHighFee enforces max(10*min, 1 NOCK) and fee > amount boundaries", () => {
+    expect(isHighFee(500_000n, 50_000n, 1_000_000n)).toBe(false);
+    expect(isHighFee(500_001n, 50_000n, 1_000_000n)).toBe(true);
+    expect(isHighFee(NICKS_PER_NOCK, 1_000n, 1_000_000n)).toBe(false);
+    expect(isHighFee(NICKS_PER_NOCK + 1n, 1_000n, 1_000_000n)).toBe(true);
+    expect(isHighFee(40_000n, 40_000n, 40_000n)).toBe(false);
+    expect(isHighFee(40_001n, 40_001n, 40_000n)).toBe(true);
   });
 });

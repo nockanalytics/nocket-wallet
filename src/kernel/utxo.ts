@@ -148,6 +148,20 @@ export type UtxoEvent =
       readonly expectedProvenance: string;
       readonly watchedFirstNames: readonly string[];
       readonly nowMs: number;
+      /** Optional PoW-verified tip binding: when supplied, quorum height & blockId MUST match. */
+      readonly verifiedTip?: { readonly height: bigint; readonly blockId: string };
+      /**
+       * Optional quorum `checkTransactionAccepted(txId)` outcomes for active reservations
+       * whose inputs disappeared from `quorum`. Required before marking any reservation
+       * confirmed or externally spent/reorged (fail closed `in_flight` if absent).
+       */
+      readonly txAcceptedByTxId?: ReadonlyMap<string, boolean>;
+    }
+  | {
+      readonly type: "advance_zero_hit";
+      readonly syncSnapshot: SyncSnapshot;
+      readonly expectedProvenance: string;
+      readonly watchedFirstNames: readonly string[];
     };
 
 export type UtxoReduceResult =
@@ -802,6 +816,12 @@ function handleReconcile(
   if (quorum.height < 0n || quorum.blockId.trim().length === 0) {
     return refuse("malformed_quorum", "Quorum snapshot requires non-negative height and non-empty blockId");
   }
+  if (
+    event.verifiedTip !== undefined &&
+    (quorum.height !== event.verifiedTip.height || quorum.blockId !== event.verifiedTip.blockId)
+  ) {
+    return refuse("malformed_quorum", "Quorum snapshot does not match PoW-verified tip");
+  }
 
   const watchedSet = new Set<string>();
   for (const fn of event.watchedFirstNames) {
@@ -961,7 +981,36 @@ function handleReconcile(
     { readonly status: "confirmed"; readonly height: bigint } | { readonly status: "failed"; readonly failureReason: ActivityFailureReason }
   >();
 
+  // Helper to restore every input note of a preserved `in_flight` reservation so the
+  // bidirectional `TrackedNote <-> ReservationRecord` invariant always holds.
+  const preserveReservationInputsInFlight = (res: ReservationRecord): void => {
+    for (const id of res.inputNoteIds) {
+      const prior = base.notes.get(id);
+      if (prior !== undefined) {
+        const fresh = quorumMap.get(id);
+        nextNotes.set(
+          id,
+          Object.freeze({
+            ...prior,
+            note: fresh ?? prior.note,
+            lifecycle: "in_flight" as const,
+            reservedByTxId: res.txId,
+            spentAtHeight: null,
+          })
+        );
+      }
+    }
+    nextReservations.set(res.txId, res);
+  };
+
   for (const [txId, res] of base.reservations.entries()) {
+    // Never drop or unlock any active reservation (`broadcasted` or `reserved`/`broadcast_uncertain`)
+    // on an unverified lower-height snapshot.
+    if (isLowerHeightReorg && event.verifiedTip === undefined) {
+      preserveReservationInputsInFlight(res);
+      continue;
+    }
+
     const anyOrphaned = res.inputNoteIds.some((id) => orphanedIds.has(id));
     if (anyOrphaned) {
       for (const id of res.inputNoteIds) {
@@ -985,36 +1034,34 @@ function handleReconcile(
     }
 
     const absentCount = res.inputNoteIds.filter((id) => !quorumMap.has(id)).length;
+    const txAccepted = event.txAcceptedByTxId?.get(txId);
+
     if (absentCount === res.inputNoteIds.length) {
-      if (res.status === "broadcasted") {
+      // Resolve vanished inputs strictly via quorum `checkTransactionAccepted(txId)`:
+      // - `true`  -> confirmed on-chain (covers both `broadcasted` and `reserved`/`broadcast_uncertain`)
+      // - `false` -> not accepted on-chain (higher-height reorg or conflicting external spend)
+      // - `undefined` -> unresolved; fail closed and keep reservation `in_flight`
+      if (txAccepted === true) {
         reservationOutcomes.set(txId, { status: "confirmed", height: quorum.height });
-      } else {
+        continue;
+      }
+      if (txAccepted === false) {
         reservationOutcomes.set(txId, {
           status: "failed",
           failureReason: Object.freeze({ kind: "input_spent_externally" as const }),
         });
+        continue;
       }
+      preserveReservationInputsInFlight(res);
       continue;
     }
 
     if (absentCount > 0) {
-      for (const id of res.inputNoteIds) {
-        const tracked = nextNotes.get(id);
-        if (tracked !== undefined && quorumMap.has(id) && tracked.reservedByTxId === txId) {
-          nextNotes.set(
-            id,
-            Object.freeze({
-              ...tracked,
-              lifecycle: "available" as const,
-              reservedByTxId: null,
-            })
-          );
-        }
-      }
-      reservationOutcomes.set(txId, {
-        status: "failed",
-        failureReason: Object.freeze({ kind: "input_spent_externally" as const }),
-      });
+      // Partial omission: NEVER delete any active reservation (`broadcasted` or `reserved` /
+      // `broadcast_uncertain`) or unlock its surviving inputs solely on a partial-omission RPC
+      // snapshot (an adversarial RPC could omit one input while the tx is still in the mempool
+      // and induce a double-spend).
+      preserveReservationInputsInFlight(res);
       continue;
     }
 
@@ -1092,6 +1139,45 @@ function handleReconcile(
   };
 }
 
+function handleAdvanceZeroHit(
+  state: AccountUtxoState,
+  event: Extract<UtxoEvent, { readonly type: "advance_zero_hit" }>
+): UtxoReduceResult {
+  const { syncSnapshot, expectedProvenance, watchedFirstNames } = event;
+  if (
+    syncSnapshot.state !== "verified" ||
+    syncSnapshot.error !== null ||
+    syncSnapshot.tipHeight === null ||
+    syncSnapshot.tipBlockId === null ||
+    syncSnapshot.filterTipHeight !== syncSnapshot.tipHeight
+  ) {
+    return refuse("malformed_quorum", "Zero-hit tip advance requires verified PoW & filter tip parity");
+  }
+  if (state.provenance !== expectedProvenance) {
+    return refuse("stale_provenance", "Cached UTXO state provenance does not match settings");
+  }
+  if (state.lastReconciledHeight === null || state.lastReconciledBlockId === null) {
+    return refuse("malformed_quorum", "Cannot zero-hit advance before initial quorum reconciliation");
+  }
+  if (syncSnapshot.tipHeight <= state.lastReconciledHeight) {
+    return refuse("invalid_height", "Zero-hit tip advance requires strictly higher tip height");
+  }
+  if (state.reservations.size > 0) {
+    return refuse("malformed_quorum", "Cannot zero-hit advance while reservations are active");
+  }
+
+  const candidate: AccountUtxoState = Object.freeze({
+    ...state,
+    lastReconciledHeight: syncSnapshot.tipHeight,
+    lastReconciledBlockId: syncSnapshot.tipBlockId,
+  });
+  const check = crossCheckWatchLedger(candidate, syncSnapshot, watchedFirstNames, expectedProvenance);
+  if (!check.ok) {
+    return refuse("malformed_quorum", `Zero-hit tip advance refused: ${check.code}`);
+  }
+  return { ok: true, state: candidate };
+}
+
 /**
  * Total pure UTXO kernel reducer: `(AccountUtxoState, UtxoEvent) -> UtxoReduceResult`.
  * Never mutates `state`; returns `{ ok: false, code, detail }` on any invariant violation.
@@ -1116,5 +1202,7 @@ export function reduceUtxo(state: AccountUtxoState, event: UtxoEvent): UtxoReduc
       return handleConfirmSpent(state, event);
     case "reconcile":
       return handleReconcile(state, event);
+    case "advance_zero_hit":
+      return handleAdvanceZeroHit(state, event);
   }
 }

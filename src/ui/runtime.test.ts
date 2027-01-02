@@ -48,6 +48,15 @@ function createFakeConfigurableTransport(opts?: {
   }[];
   readonly resetCalls: number[];
   readonly disposeCalls: number[];
+  readonly fetchCalls: (readonly string[])[];
+  readonly emit: (next: SyncSnapshot) => void;
+  readonly setFailConfigure: (code: string | undefined) => void;
+  readonly setQuorumResult: (next: {
+    readonly ok: true;
+    readonly height: bigint;
+    readonly blockId: string;
+    readonly notesByFirstName: ReadonlyMap<string, readonly []>;
+  }) => void;
 } {
   let snapshot: SyncSnapshot = createIdleSyncSnapshot();
   const subs = new Set<(s: SyncSnapshot) => void>();
@@ -64,6 +73,20 @@ function createFakeConfigurableTransport(opts?: {
   const resetCalls: number[] = [];
   const disposeCalls: number[] = [];
 
+  const fetchCalls: (readonly string[])[] = [];
+  let failConfigureNext = opts?.failConfigureCode;
+  let quorumResult: {
+    readonly ok: true;
+    readonly height: bigint;
+    readonly blockId: string;
+    readonly notesByFirstName: ReadonlyMap<string, readonly []>;
+  } = {
+    ok: true,
+    height: 210_900n,
+    blockId: MAINNET_DECOY_POOL[0] ?? "blk",
+    notesByFirstName: new Map(),
+  };
+
   const emit = (next: SyncSnapshot): void => {
     snapshot = next;
     for (const s of subs) s(next);
@@ -72,17 +95,17 @@ function createFakeConfigurableTransport(opts?: {
   const transport: ConfigurablePrivateChainTransport = {
     async configureTransport(settings, watch) {
       configureCalls.push({ settings, watch });
-      if (opts?.failConfigureCode !== undefined) {
+      if (failConfigureNext !== undefined) {
         emit({
           ...snapshot,
           state: "error",
           error: {
-            code: opts.failConfigureCode,
-            detail: opts.failConfigureCode,
+            code: failConfigureNext,
+            detail: failConfigureNext,
             isTamper: false,
           },
         });
-        throw new Error(opts.failConfigureCode);
+        throw new Error(failConfigureNext);
       }
       return snapshot;
     },
@@ -95,12 +118,10 @@ function createFakeConfigurableTransport(opts?: {
       return () => subs.delete(cb);
     },
     setWatchlist: async () => {},
-    fetchQuorumNotesByFirstName: async () => ({
-      ok: true,
-      height: 210_900n,
-      blockId: MAINNET_DECOY_POOL[0] ?? "blk",
-      notesByFirstName: new Map(),
-    }),
+    fetchQuorumNotesByFirstName: async (fns) => {
+      fetchCalls.push([...fns]);
+      return quorumResult;
+    },
     broadcastTransaction: async () => ({
       acceptedCount: 1,
       requiredK: 1,
@@ -116,7 +137,21 @@ function createFakeConfigurableTransport(opts?: {
     },
   };
 
-  return { transport, configureCalls, watchStateCalls, resetCalls, disposeCalls };
+  return {
+    transport,
+    configureCalls,
+    watchStateCalls,
+    resetCalls,
+    disposeCalls,
+    fetchCalls,
+    emit,
+    setFailConfigure: (code: string | undefined) => {
+      failConfigureNext = code;
+    },
+    setQuorumResult: (next: typeof quorumResult) => {
+      quorumResult = next;
+    },
+  };
 }
 
 async function waitForPhase(
@@ -197,12 +232,9 @@ describe("src/ui/runtime.ts production-path transport lifecycle & LockKind colli
     // Import vault -> registers Account 0 `simple` + `coinbase` lockKinds + watchlist
     runtime.dispatch({ type: "start_import" });
     runtime.dispatch({
-      type: "update_import_mnemonic",
+      type: "submit_onboarding_password",
       mnemonic:
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
-    });
-    runtime.dispatch({
-      type: "submit_onboarding_password",
       password: "Runtime-Test-Password-99!",
       confirmPassword: "Runtime-Test-Password-99!",
     });
@@ -251,5 +283,139 @@ describe("src/ui/runtime.ts production-path transport lifecycle & LockKind colli
     const afterDispose = fake.watchStateCalls[fake.watchStateCalls.length - 1];
     expect(afterDispose?.firstNames).toEqual([]);
     expect(fake.disposeCalls.length).toBe(1);
+  });
+
+  it("gates UTXO reconciliation on PoW tip parity, skips RPC on zero-hit blocks (PRIV-01), and rolls back failed settings saves", async () => {
+    const wasmApi: IrisWasmApi = await ensureIrisWasm(fs.readFileSync(findIrisWasmBgPath()));
+    const vaultStorage = new MemoryVaultStorage();
+    const settingsStorage = new MemorySettingsStorage();
+    const utxoStore = new MemoryUtxoStateStore();
+    const fake = createFakeConfigurableTransport();
+
+    const runtime = createWalletRuntime({
+      wasmApi,
+      transport: fake.transport,
+      vaultStorage,
+      settingsStorage,
+      utxoStore,
+    });
+    await runtime.boot();
+
+    // Import vault
+    runtime.dispatch({ type: "start_import" });
+    runtime.dispatch({
+      type: "submit_onboarding_password",
+      mnemonic:
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+      password: "Runtime-Test-Password-99!",
+      confirmPassword: "Runtime-Test-Password-99!",
+    });
+    await waitForPhase(() => runtime.getSnapshot().phase, "ready");
+    const ready0 = runtime.getSnapshot();
+    if (ready0.phase !== "ready") throw new Error("expected ready");
+    const acc0 = ready0.accounts[0];
+    if (acc0 === undefined) throw new Error("expected account 0");
+
+    // 1. PoW tip parity gate: RPC returns mismatched height (210_901 != 210_900) -> MUST NOT persist!
+    fake.setQuorumResult({
+      ok: true,
+      height: 210_901n,
+      blockId: "BlockSkew",
+      notesByFirstName: new Map(),
+    });
+    fake.emit({
+      state: "verified",
+      tipHeight: 210_900n,
+      tipBlockId: "Block210900",
+      checkpointHeight: 210_000n,
+      checkpointId: "cp-1",
+      filterTipHeight: 210_900n,
+      watchBalancesByFirstName: new Map([
+        [acc0.simpleFirstName, { status: "exact", balanceNicks: 0n }],
+        [acc0.coinbaseFirstName, { status: "exact", balanceNicks: 0n }],
+      ]),
+      error: null,
+    });
+    await vi.waitFor(() => {
+      expect(fake.fetchCalls.length).toBeGreaterThanOrEqual(1);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const afterSkew = await utxoStore.getState(acc0.pkh);
+    expect(afterSkew.lastReconciledHeight).toBeNull();
+
+    // 2. Initial hydration with matching PoW tip parity succeeds
+    fake.setQuorumResult({
+      ok: true,
+      height: 210_900n,
+      blockId: "Block210900",
+      notesByFirstName: new Map(),
+    });
+    runtime.dispatch({ type: "sync_notes_requested" });
+    await vi.waitFor(async () => {
+      const st = await utxoStore.getState(acc0.pkh);
+      expect(st.lastReconciledHeight).toBe(210_900n);
+    });
+    const fetchCountAfterHydration = fake.fetchCalls.length;
+
+    // 3. PRIV-01: Zero-hit monotonic block (210_901, same WatchLedger balances) makes ZERO RPC calls & advances tip locally!
+    fake.emit({
+      state: "verified",
+      tipHeight: 210_901n,
+      tipBlockId: "Block210901",
+      checkpointHeight: 210_000n,
+      checkpointId: "cp-1",
+      filterTipHeight: 210_901n,
+      watchBalancesByFirstName: new Map([
+        [acc0.simpleFirstName, { status: "exact", balanceNicks: 0n }],
+        [acc0.coinbaseFirstName, { status: "exact", balanceNicks: 0n }],
+      ]),
+      error: null,
+    });
+    await vi.waitFor(async () => {
+      const st = await utxoStore.getState(acc0.pkh);
+      expect(st.lastReconciledHeight).toBe(210_901n);
+    });
+    expect(fake.fetchCalls.length).toBe(fetchCountAfterHydration);
+
+    // 4. Filter-hit block (210_902, WatchLedger balance increases) DOES trigger RPC fetch!
+    fake.setQuorumResult({
+      ok: true,
+      height: 210_902n,
+      blockId: "Block210902",
+      notesByFirstName: new Map(),
+    });
+    fake.emit({
+      state: "verified",
+      tipHeight: 210_902n,
+      tipBlockId: "Block210902",
+      checkpointHeight: 210_000n,
+      checkpointId: "cp-1",
+      filterTipHeight: 210_902n,
+      watchBalancesByFirstName: new Map([
+        [acc0.simpleFirstName, { status: "exact", balanceNicks: 65_536n }],
+        [acc0.coinbaseFirstName, { status: "exact", balanceNicks: 0n }],
+      ]),
+      error: null,
+    });
+    await vi.waitFor(() => {
+      expect(fake.fetchCalls.length).toBe(fetchCountAfterHydration + 1);
+    });
+
+    // 5. Settings save fails transport configure -> settingsStorage NOT overwritten & runtime stays on old settings!
+    const beforeSave = await settingsStorage.getSettings();
+    fake.setFailConfigure("configure_failed");
+    runtime.dispatch({
+      type: "save_settings_requested",
+      settings: { ...DEFAULT_WALLET_SETTINGS, decoyCount: 8 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(await settingsStorage.getSettings()).toEqual(beforeSave);
+    const snapAfterFail = runtime.getSnapshot();
+    expect(snapAfterFail.phase).toBe("ready");
+    if (snapAfterFail.phase === "ready") {
+      expect(snapAfterFail.settings.decoyCount).toBe(DEFAULT_WALLET_SETTINGS.decoyCount);
+    }
+
+    runtime.dispose();
   });
 });

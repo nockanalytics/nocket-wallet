@@ -24,6 +24,7 @@ import {
 } from "../kernel/settings";
 import {
   decryptVaultPayload,
+  decryptWithDerivedKey,
   encryptVaultPayload,
   encryptWithDerivedKey,
   type EncryptedVaultEnvelope,
@@ -90,10 +91,12 @@ export interface WalletVaultOptions {
 }
 
 interface UnlockedSession {
-  readonly payload: VaultPayloadV1;
+  readonly envelope: EncryptedVaultEnvelope;
   readonly sessionKey: CryptoKey;
+  readonly utxoCacheKey: CryptoKey;
   readonly aadMeta: VaultEnvelopeAadMeta;
   readonly lastIvB64: string;
+  readonly accountRecords: readonly VaultAccountRecord[];
   readonly accounts: readonly DerivedAccount[];
 }
 
@@ -375,6 +378,14 @@ export class WalletVault {
     return session.accounts;
   }
 
+  /**
+   * Return the domain-separated non-extractable AES-256-GCM subkey for encrypting
+   * cached UTXO state at rest. Fails closed with `vault_locked` when locked.
+   */
+  getUtxoCacheKey(): CryptoKey {
+    return this.requireUnlocked().utxoCacheKey;
+  }
+
   async createVault(
     password: string,
     opts?: VaultCreateOptions
@@ -402,7 +413,10 @@ export class WalletVault {
         payload.accounts,
         derivedForTimelock
       );
-      const { envelope, sessionKey } = await encryptVaultPayload(JSON.stringify(payload), password);
+      const { envelope, sessionKey, utxoCacheKey } = await encryptVaultPayload(
+        JSON.stringify(payload),
+        password
+      );
       if (capturedEpoch !== this.lockEpoch) {
         throw new VaultError("vault_locked", "Vault was locked while creating");
       }
@@ -420,10 +434,12 @@ export class WalletVault {
       }
 
       this.unlocked = {
-        payload,
+        envelope,
         sessionKey,
+        utxoCacheKey,
         aadMeta: this.extractAadMeta(envelope),
         lastIvB64: envelope.ivB64,
+        accountRecords: payload.accounts,
         accounts,
       };
       this.scheduleAutoLock();
@@ -468,7 +484,10 @@ export class WalletVault {
         payload.accounts,
         derivedForTimelock
       );
-      const { envelope, sessionKey } = await encryptVaultPayload(JSON.stringify(payload), password);
+      const { envelope, sessionKey, utxoCacheKey } = await encryptVaultPayload(
+        JSON.stringify(payload),
+        password
+      );
       if (capturedEpoch !== this.lockEpoch) {
         throw new VaultError("vault_locked", "Vault was locked while importing");
       }
@@ -486,10 +505,12 @@ export class WalletVault {
       }
 
       this.unlocked = {
-        payload,
+        envelope,
         sessionKey,
+        utxoCacheKey,
         aadMeta: this.extractAadMeta(envelope),
         lastIvB64: envelope.ivB64,
+        accountRecords: payload.accounts,
         accounts,
       };
       this.scheduleAutoLock();
@@ -510,7 +531,7 @@ export class WalletVault {
         throw new VaultError("vault_not_found", "No encrypted vault exists");
       }
 
-      const { plaintext, sessionKey } = await decryptVaultPayload(envelope, password);
+      const { plaintext, sessionKey, utxoCacheKey } = await decryptVaultPayload(envelope, password);
       const payload = parseVaultPayloadV1(plaintext);
       const accounts = deriveAccountsFromMnemonic(
         this.wasmApi,
@@ -524,10 +545,12 @@ export class WalletVault {
       }
 
       this.unlocked = {
-        payload,
+        envelope,
         sessionKey,
+        utxoCacheKey,
         aadMeta: this.extractAadMeta(envelope),
         lastIvB64: envelope.ivB64,
+        accountRecords: payload.accounts,
         accounts,
       };
       this.scheduleAutoLock();
@@ -540,8 +563,35 @@ export class WalletVault {
       const session = this.requireUnlocked();
       const capturedEpoch = this.lockEpoch;
 
+      // Re-read the persisted envelope under lock so a concurrent `addAccount` from another
+      // extension surface (e.g. Popup + Sidepanel) is never overwritten by a stale in-memory copy.
+      const latestEnvelope = await this.storage.getEnvelope();
+      if (capturedEpoch !== this.lockEpoch || this.unlocked === null) {
+        throw new VaultError("vault_locked", "Vault was locked while adding account");
+      }
+      if (latestEnvelope === null) {
+        throw new VaultError("vault_not_found", "No encrypted vault exists");
+      }
+      if (
+        latestEnvelope.version !== session.aadMeta.version ||
+        latestEnvelope.kdf !== session.aadMeta.kdf ||
+        latestEnvelope.iterations !== session.aadMeta.iterations ||
+        latestEnvelope.saltB64 !== session.aadMeta.saltB64
+      ) {
+        throw new VaultError(
+          "invalid_password_or_corrupt_vault",
+          "Vault metadata changed externally; unlock again"
+        );
+      }
+
+      const decryptedPlaintext = await decryptWithDerivedKey(session.sessionKey, latestEnvelope);
+      if (capturedEpoch !== this.lockEpoch || this.unlocked === null) {
+        throw new VaultError("vault_locked", "Vault was locked while adding account");
+      }
+      const decryptedPayload = parseVaultPayloadV1(decryptedPlaintext);
+
       let maxIndex = -1;
-      for (const acc of session.payload.accounts) {
+      for (const acc of decryptedPayload.accounts) {
         if (acc.index > maxIndex) {
           maxIndex = acc.index;
         }
@@ -552,15 +602,15 @@ export class WalletVault {
       const nextRecord: VaultAccountRecord = Object.freeze({ index: nextIndex, label: nextLabel });
 
       const nextPayload: VaultPayloadV1 = Object.freeze({
-        ...session.payload,
-        accounts: Object.freeze([...session.payload.accounts, nextRecord]),
+        ...decryptedPayload,
+        accounts: Object.freeze([...decryptedPayload.accounts, nextRecord]),
       });
 
       const nextEnvelope = await encryptWithDerivedKey(
         session.sessionKey,
         session.aadMeta,
         JSON.stringify(nextPayload),
-        session.lastIvB64
+        latestEnvelope.ivB64
       );
       if (capturedEpoch !== this.lockEpoch || this.unlocked === null) {
         throw new VaultError("vault_locked", "Vault was locked while adding account");
@@ -570,15 +620,15 @@ export class WalletVault {
         throw new VaultError("vault_locked", "Vault was locked while persisting new account");
       }
 
-      // Derive against latest `this.settings` & merge into latest `this.unlocked.accounts`
-      // so a concurrent `applySettings()` during awaits is never overwritten.
-      const derivedNew = deriveAccountsFromMnemonic(
+      // Derive all accounts from the fresh payload against latest `this.settings` so both
+      // any concurrently added accounts and concurrent `applySettings()` are reflected cleanly.
+      const derivedAll = deriveAccountsFromMnemonic(
         this.wasmApi,
-        session.payload.mnemonic,
-        [nextRecord],
+        decryptedPayload.mnemonic,
+        nextPayload.accounts,
         this.settings.coinbaseTimelockBlocks
       );
-      const newAccount = derivedNew[0];
+      const newAccount = derivedAll.find((acc) => acc.index === nextIndex);
       if (newAccount === undefined) {
         throw new VaultError("invalid_account", "Failed to derive new account");
       }
@@ -586,9 +636,10 @@ export class WalletVault {
       const currentSession = this.unlocked;
       this.unlocked = {
         ...currentSession,
-        payload: nextPayload,
+        envelope: nextEnvelope,
+        accountRecords: nextPayload.accounts,
         lastIvB64: nextEnvelope.ivB64,
-        accounts: Object.freeze([...currentSession.accounts, newAccount]),
+        accounts: derivedAll,
       };
       this.scheduleAutoLock();
       return newAccount;
@@ -610,10 +661,17 @@ export class WalletVault {
     let pubCopy: Uint8Array | null = null;
     let pkh = "";
 
+    const capturedEpoch = this.lockEpoch;
+    const decryptedPlaintext = await decryptWithDerivedKey(session.sessionKey, session.envelope);
+    if (capturedEpoch !== this.lockEpoch || this.unlocked === null) {
+      throw new VaultError("vault_locked", "Vault was locked while deriving signing key");
+    }
+    const decryptedPayload = parseVaultPayloadV1(decryptedPlaintext);
+
     // Extract signing bytes and release WASM handles BEFORE awaiting async callback `fn`.
     let masterKey: IrisExtendedKeyLike;
     try {
-      masterKey = this.wasmApi.deriveMasterKeyFromMnemonic(session.payload.mnemonic, "");
+      masterKey = this.wasmApi.deriveMasterKeyFromMnemonic(decryptedPayload.mnemonic, "");
     } catch {
       throw new VaultError("wasm_error", "Failed to derive master key for signing");
     }
